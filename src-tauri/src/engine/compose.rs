@@ -2,13 +2,18 @@
 //!
 //! 規則（實戰驗證版）：
 //! 1. 過濾後保留的每一幀依序由左到右、由上到下填入，最後一排留深色空白。
-//! 2. 單格寬度：3 欄 = 500px，4 欄 = 380px（把總寬鎖在 1500~1600px 甜蜜點）。
+//! 2. 單格寬度：2 欄 = 750px、3 欄 = 500px、4 欄 = 380px
+//!    （2 欄總寬 1548px 是「單格夠大又不超過 AI 壓縮上限」的新甜蜜點）。
 //! 3. 每格之間 16px 深色邊距（#1C1C1E），左上角紅底白字標籤（#DC2626）。
-//! 4. 超過單頁格數自動分頁輸出 `{stem}_grid_01.jpg`（JPEG 品質 85）。
+//! 4. 縮圖一律用 `FilterType::Lanczos3`，文字縮小後筆畫才不會糊掉。
+//! 5. 超過單頁格數自動分頁輸出 `{stem}_grid_01.jpg/.png`（JPEG 品質 92 / PNG 無損）。
 
 use image::{imageops, imageops::FilterType, Rgb, RgbImage};
 
 use crate::engine::font::{draw_text, text_width};
+
+/// 縮圖濾鏡。全專案只准用這個：Nearest / Triangle 會把細字糊成一團。
+pub const RESIZE_FILTER: FilterType = FilterType::Lanczos3;
 
 /// 格與格之間、以及外框的深色邊距。
 pub const GAP: u32 = 16;
@@ -24,8 +29,8 @@ pub const BG: Rgb<u8> = Rgb([0x1C, 0x1C, 0x1E]);
 pub const LABEL_BG: Rgb<u8> = Rgb([0xDC, 0x26, 0x26]);
 /// 標籤白字
 pub const LABEL_FG: Rgb<u8> = Rgb([0xFF, 0xFF, 0xFF]);
-/// JPEG 品質
-pub const JPEG_QUALITY: u8 = 85;
+/// JPEG 品質：92 是「檔案還算小、文字邊緣不出現壓縮毛邊」的平衡點。
+pub const JPEG_QUALITY: u8 = 92;
 
 /// 單像素灰階色差門檻
 pub const GRAY_DIFF_THRESHOLD: u8 = 8;
@@ -41,12 +46,12 @@ pub struct PlacedFrame {
     pub index: usize,
 }
 
-/// 3 欄 → 500px；4 欄 → 380px
+/// 2 欄 → 750px；3 欄 → 500px；4 欄 → 380px
 pub fn cell_width(cols: u32) -> u32 {
-    if cols >= 4 {
-        380
-    } else {
-        500
+    match cols {
+        0..=2 => 750,
+        3 => 500,
+        _ => 380,
     }
 }
 
@@ -142,7 +147,7 @@ pub fn compose_page(frames: &[PlacedFrame], cols: u32, rows: u32) -> RgbImage {
         let scaled = if frame.image.width() == cell_w && frame.image.height() == cell_h {
             frame.image.clone()
         } else {
-            imageops::resize(&frame.image, cell_w, cell_h, FilterType::Lanczos3)
+            imageops::resize(&frame.image, cell_w, cell_h, RESIZE_FILTER)
         };
         imageops::overlay(&mut canvas, &scaled, x as i64, (y + LABEL_HEIGHT) as i64);
 
@@ -188,12 +193,16 @@ fn draw_tag(canvas: &mut RgbImage, x: u32, y: u32, text: &str) {
     draw_text(canvas, x + pad_x, y + pad_y, text, scale, LABEL_FG);
 }
 
-/// 輸出檔名：`{stem}_grid_01.jpg`
-pub fn page_filename(stem: &str, page: usize) -> String {
-    format!("{stem}_grid_{:02}.jpg", page)
+/// 輸出檔名：`{stem}_grid_01.jpg` / `{stem}_grid_01.png`
+pub fn page_filename(stem: &str, page: usize, png: bool) -> String {
+    if png {
+        format!("{stem}_grid_{:02}.png", page)
+    } else {
+        format!("{stem}_grid_{:02}.jpg", page)
+    }
 }
 
-/// 以 JPEG 品質 85 存檔。
+/// 以 JPEG 品質 92 存檔。
 pub fn save_jpeg(img: &RgbImage, path: &std::path::Path) -> anyhow::Result<()> {
     use std::io::BufWriter;
     let file = std::fs::File::create(path)?;
@@ -201,6 +210,31 @@ pub fn save_jpeg(img: &RgbImage, path: &std::path::Path) -> anyhow::Result<()> {
     let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut w, JPEG_QUALITY);
     enc.encode_image(img)?;
     Ok(())
+}
+
+/// 無損 PNG 存檔（全螢幕密集小字、細微 UI 邊框要保留原樣時用這個）。
+pub fn save_png(img: &RgbImage, path: &std::path::Path) -> anyhow::Result<()> {
+    use image::ImageEncoder;
+    use std::io::BufWriter;
+    let file = std::fs::File::create(path)?;
+    let mut w = BufWriter::new(file);
+    let enc = image::codecs::png::PngEncoder::new(&mut w);
+    enc.write_image(
+        img.as_raw(),
+        img.width(),
+        img.height(),
+        image::ExtendedColorType::Rgb8,
+    )?;
+    Ok(())
+}
+
+/// 依設定挑格式存檔。
+pub fn save_page(img: &RgbImage, path: &std::path::Path, png: bool) -> anyhow::Result<()> {
+    if png {
+        save_png(img, path)
+    } else {
+        save_jpeg(img, path)
+    }
 }
 
 #[cfg(test)]
@@ -213,14 +247,23 @@ mod tests {
 
     #[test]
     fn widths_hit_the_sweet_spot() {
+        assert_eq!(cell_width(2), 750);
         assert_eq!(cell_width(3), 500);
         assert_eq!(cell_width(4), 380);
+        // 2x3 → 2*750 + 3*16 = 1548（單格大一倍，總寬仍在 1500~1600）
+        assert_eq!(page_size(2, 3, 750, 422).0, 1548);
         // 3x3 / 3x4 → 3*500 + 4*16 = 1564
         assert_eq!(page_size(3, 4, 500, 300).0, 1564);
         // 4x4 / 4x5 → 4*380 + 5*16 = 1600
         assert_eq!(page_size(4, 5, 380, 214).0, 1600);
         // 高度要多算每格上方的標題列
         assert_eq!(page_size(3, 4, 500, 300).1, 4 * (300 + LABEL_HEIGHT) + 5 * GAP);
+    }
+
+    /// 縮圖一定要用 Lanczos3（改成 Nearest/Triangle 文字會糊掉）。
+    #[test]
+    fn resize_filter_is_lanczos3() {
+        assert!(matches!(RESIZE_FILTER, FilterType::Lanczos3));
     }
 
     /// 標籤必須待在純黑標題列裡，縮圖的第一個像素不能被壓到。
@@ -291,8 +334,16 @@ mod tests {
 
     #[test]
     fn page_filename_is_padded() {
-        assert_eq!(page_filename("螢幕錄影", 1), "螢幕錄影_grid_01.jpg");
-        assert_eq!(page_filename("a", 12), "a_grid_12.jpg");
+        assert_eq!(page_filename("螢幕錄影", 1, false), "螢幕錄影_grid_01.jpg");
+        assert_eq!(page_filename("a", 12, false), "a_grid_12.jpg");
+        assert_eq!(page_filename("螢幕錄影", 1, true), "螢幕錄影_grid_01.png");
+        assert_eq!(page_filename("a", 12, true), "a_grid_12.png");
+    }
+
+    /// JPEG 品質鎖在 92（文字邊緣不出現壓縮毛邊）。
+    #[test]
+    fn jpeg_quality_is_92() {
+        assert_eq!(JPEG_QUALITY, 92);
     }
 
     /// 用專案內的截圖當素材，實際產一張 3x4 網格圖，肉眼檢查排版/標籤。

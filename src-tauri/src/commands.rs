@@ -486,6 +486,8 @@ fn run_convert(
     let per_page = (cols * rows) as usize;
     let stem = util::video_stem(video);
     let total_pages = frames.len().div_ceil(per_page);
+    let png = cfg.wants_png();
+    let fmt_label = if png { "PNG" } else { "JPEG" };
 
     let mut written = Vec::new();
     for (i, chunk) in frames.chunks(per_page).enumerate() {
@@ -493,12 +495,12 @@ fn run_convert(
             anyhow::bail!("已取消");
         }
         let page = compose::compose_page(chunk, cols, rows);
-        let path = out_dir.join(compose::page_filename(&stem, i + 1));
-        compose::save_jpeg(&page, &path)?;
+        let path = out_dir.join(compose::page_filename(&stem, i + 1, png));
+        compose::save_page(&page, &path, png)?;
         written.push(path);
 
         let percent = 82.0 + ((i + 1) as f64 / total_pages as f64) * 16.0;
-        progress(percent, &format!("輸出 JPEG {}/{}...", i + 1, total_pages));
+        progress(percent, &format!("輸出 {fmt_label} {}/{}...", i + 1, total_pages));
     }
 
     progress(100.0, "完成");

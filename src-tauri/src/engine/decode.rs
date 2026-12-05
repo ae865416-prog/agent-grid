@@ -13,10 +13,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use anyhow::{anyhow, bail, Context, Result};
-use image::{imageops, imageops::FilterType, RgbImage};
+use image::{imageops, RgbImage};
 
 use crate::config::AppConfig;
-use crate::engine::compose::{cell_height, cell_width, crop_roi, should_keep, PlacedFrame};
+use crate::engine::compose::{
+    cell_height, cell_width, crop_roi, should_keep, PlacedFrame, RESIZE_FILTER,
+};
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -190,8 +192,10 @@ pub fn extract(
 
         if keep {
             // 3) 縮到單格寬度後留存（記憶體才不會爆）
+            //    濾鏡固定 Lanczos3：1600px 寬的全螢幕截圖縮到 750/500px 時，
+            //    Nearest / Triangle 會讓小字筆畫斷掉，Lanczos3 還能保住對比。
             let ch = cell_height(cw, cropped.width(), cropped.height());
-            let scaled = imageops::resize(&cropped, cw, ch, FilterType::Lanczos3);
+            let scaled = imageops::resize(&cropped, cw, ch, RESIZE_FILTER);
             frames.push(PlacedFrame {
                 image: scaled,
                 time,
@@ -261,9 +265,39 @@ mod tests {
         std::fs::create_dir_all(out).unwrap();
         for (i, chunk) in frames.chunks(12).enumerate() {
             let page = compose_page(chunk, 3, 4);
-            let path = out.join(page_filename("dsh", i + 1));
+            let path = out.join(page_filename("dsh", i + 1, false));
             save_jpeg(&page, &path).expect("存檔失敗");
             println!("wrote {} ({}x{})", path.display(), page.width(), page.height());
+        }
+    }
+
+    /// 產 2x3（單格 750px）的 JPG 92 與 PNG 各一張，肉眼比對細字清晰度。
+    /// `cargo test --lib render_sample_2x3_formats -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn render_sample_2x3_formats() {
+        use crate::config::AppConfig;
+        use crate::engine::compose::{compose_page, page_filename, save_page};
+        use crate::engine::ffmpeg;
+
+        let exe = ffmpeg::ensure().expect("ffmpeg 不可用");
+        let video = std::path::Path::new("../DSH Tauri 2026-12-05 15-10-15.mp4");
+        let meta = probe(&exe, video).expect("讀不到影片資訊");
+        let mut cfg = AppConfig::default();
+        cfg.fps = 1;
+        cfg.grid = "2x3".into();
+        let cancel = AtomicBool::new(false);
+        let frames = extract(&exe, video, &meta, &cfg, &cancel, |_| {}).expect("抽幀失敗");
+
+        let (cols, rows) = cfg.grid_spec();
+        std::fs::create_dir_all("../artifacts").unwrap();
+        for png in [false, true] {
+            let chunk = &frames[..frames.len().min(6)];
+            let page = compose_page(chunk, cols, rows);
+            let name = if png { "sample_grid_2x3.png" } else { "sample_grid_2x3.jpg" };
+            let path = std::path::Path::new("../artifacts").join(name);
+            save_page(&page, &path, png).expect("存檔失敗");
+            println!("wrote {} ({}x{})", page_filename("sample", 1, png), page.width(), page.height());
         }
     }
 }

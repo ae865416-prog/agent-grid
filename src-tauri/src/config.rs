@@ -87,8 +87,10 @@ pub struct AppConfig {
     // ── 抽幀 / 排版 ──
     /// 1 / 2 / 3 / 4 / 5 / 8
     pub fps: u32,
-    /// "3x3" | "3x4" | "4x4" | "4x5"
+    /// "2x3" | "3x3" | "3x4" | "4x4" | "4x5"
     pub grid: String,
+    /// 圖組輸出格式："jpg"（品質 92，預設）| "png"（無損，細字最銳利）
+    pub grid_format: String,
     pub smart_filter: bool,
     /// 百分比：0.05 / 0.1 / 0.5 / 1.5（單像素灰階色差 > 8 的像素佔比）
     pub sensitivity: f64,
@@ -133,6 +135,7 @@ impl Default for AppConfig {
 
             fps: 1,
             grid: "3x4".into(),
+            grid_format: "jpg".into(),
             smart_filter: true,
             sensitivity: 0.1,
 
@@ -159,8 +162,11 @@ impl AppConfig {
         if self.fps == 0 || self.fps > 60 {
             self.fps = 1;
         }
-        if !matches!(self.grid.as_str(), "3x3" | "3x4" | "4x4" | "4x5") {
+        if !matches!(self.grid.as_str(), "2x3" | "3x3" | "3x4" | "4x4" | "4x5") {
             self.grid = "3x4".into();
+        }
+        if !matches!(self.grid_format.as_str(), "jpg" | "png") {
+            self.grid_format = "jpg".into();
         }
         if !matches!(self.rec_fps, 15 | 30 | 60) {
             self.rec_fps = 30;
@@ -227,12 +233,18 @@ impl AppConfig {
 
     pub fn grid_spec(&self) -> (u32, u32) {
         match self.grid.as_str() {
+            "2x3" => (2, 3),
             "3x3" => (3, 3),
             "3x4" => (3, 4),
             "4x4" => (4, 4),
             "4x5" => (4, 5),
             _ => (3, 4),
         }
+    }
+
+    /// 輸出格式是不是 PNG（否則一律走 JPEG 92）。
+    pub fn wants_png(&self) -> bool {
+        self.grid_format == "png"
     }
 }
 
@@ -404,6 +416,49 @@ mod tests {
         let fresh = parse(r#"{ "autoConvert": true, "autoConvertFile": false }"#);
         assert!(!fresh.auto_convert_file);
         assert!(fresh.auto_convert_recording);
+    }
+
+    /// 圖組格式只認 jpg / png，預設 jpg（檔案小、92 品質）。
+    #[test]
+    fn grid_format_accepts_jpg_and_png_only() {
+        let cfg = AppConfig::default();
+        assert_eq!(cfg.grid_format, "jpg");
+        assert!(!cfg.wants_png());
+
+        let mut png = AppConfig {
+            grid_format: "png".into(),
+            ..AppConfig::default()
+        };
+        png.sanitize();
+        assert_eq!(png.grid_format, "png");
+        assert!(png.wants_png());
+
+        let mut junk = AppConfig {
+            grid_format: "webp".into(),
+            ..AppConfig::default()
+        };
+        junk.sanitize();
+        assert_eq!(junk.grid_format, "jpg");
+    }
+
+    #[test]
+    fn grid_spec_supports_2x3() {
+        let mut cfg = AppConfig {
+            grid: "2x3".into(),
+            ..AppConfig::default()
+        };
+        cfg.sanitize();
+        assert_eq!(cfg.grid, "2x3");
+        assert_eq!(cfg.grid_spec(), (2, 3));
+    }
+
+    /// 舊 config.json 沒有 gridFormat → 補成 jpg，不要整份重置。
+    #[test]
+    fn legacy_json_without_grid_format_defaults_to_jpg() {
+        let cfg = parse(r#"{ "grid": "2x3", "fps": 2 }"#);
+        assert_eq!(cfg.grid_format, "jpg");
+        assert_eq!(cfg.grid, "2x3");
+        assert_eq!(cfg.fps, 2);
     }
 
     #[test]

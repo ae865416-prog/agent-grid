@@ -21,6 +21,7 @@
     audioMic: false,
     fps: 1,
     grid: '3x4',
+    gridFormat: 'jpg',
     smartFilter: true,
     sensitivity: 0.1,
     autoConvertFile: true,
@@ -62,6 +63,7 @@
 
     $('fps').value = String(config.fps);
     $('grid').value = config.grid;
+    $('gridFormat').value = config.gridFormat;
     $('smartFilter').checked = !!config.smartFilter;
     $('sensitivity').value = String(config.sensitivity);
     $('sensitivity').disabled = !config.smartFilter;
@@ -124,6 +126,7 @@
       audioMic: $('audioMic').checked,
       fps: Number($('fps').value),
       grid: $('grid').value,
+      gridFormat: $('gridFormat').value,
       smartFilter: $('smartFilter').checked,
       sensitivity: Number($('sensitivity').value),
       autoConvertFile: $('autoConvertFile').checked,
@@ -478,7 +481,7 @@
 
   // ── 初始化 ────────────────────────────────────────────────
   function bind() {
-    ['recFps', 'recRes', 'recFormat', 'fps', 'grid', 'sensitivity'].forEach((id) =>
+    ['recFps', 'recRes', 'recFormat', 'fps', 'grid', 'gridFormat', 'sensitivity'].forEach((id) =>
       $(id).addEventListener('change', scheduleSave)
     );
     ['smartFilter', 'autoConvertFile', 'autoConvertRecording', 'openFolder', 'audioSystem', 'audioMic'].forEach(
