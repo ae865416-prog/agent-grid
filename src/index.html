@@ -33,7 +33,7 @@
           <span>螢幕錄影</span>
           <span class="card-head-hint">硬體加速擷取 · 自動寫入游標</span>
         </div>
-        <div class="row">
+        <div class="row wrap">
           <div class="field">
             <span class="lbl">錄影幀率</span>
             <select id="recFps" class="sel">
@@ -54,10 +54,17 @@
             <span class="lbl">儲存格式</span>
             <select id="recFormat" class="sel">
               <option value="mp4">.mp4 (H.264)</option>
+              <option value="mp4hevc">.mp4 (H.265)</option>
+              <option value="mov">.mov</option>
               <option value="mkv">.mkv</option>
               <option value="webm">.webm</option>
             </select>
           </div>
+        </div>
+        <div class="row inline wrap">
+          <label class="chk"><input type="checkbox" id="audioSystem"><span class="box"></span>錄製電腦系統聲音</label>
+          <label class="chk"><input type="checkbox" id="audioMic"><span class="box"></span>錄製麥克風</label>
+          <span class="note">都不勾 = 純影像（無音軌）</span>
         </div>
         <div class="row rec-btns">
           <button class="btn rec" id="btnRecFull"><span class="rec-dot"></span>錄製全螢幕</button>
@@ -110,7 +117,8 @@
         </div>
 
         <div class="row inline wrap">
-          <label class="chk"><input type="checkbox" id="autoConvert"><span class="box"></span>選檔 / 拖曳 / 錄影後直接開始轉換</label>
+          <label class="chk"><input type="checkbox" id="autoConvertFile"><span class="box"></span>選檔 / 拖曳後自動轉換</label>
+          <label class="chk"><input type="checkbox" id="autoConvertRecording"><span class="box"></span>錄影結束後自動轉換</label>
           <label class="chk"><input type="checkbox" id="openFolder"><span class="box"></span>轉換完成自動開啟資料夾</label>
         </div>
 
@@ -125,10 +133,19 @@
       <section class="card">
         <div class="card-head"><span>儲存位置</span></div>
         <div class="row save-row">
+          <span class="save-label">網格圖組</span>
           <span class="save-text" id="saveText">自動存在原影片旁，並建立子資料夾</span>
           <div class="save-btns">
             <button class="btn dark" id="btnPickDir">指定目錄...</button>
             <button class="btn ghost" id="btnResetDir">重設為預設</button>
+          </div>
+        </div>
+        <div class="row save-row">
+          <span class="save-label">錄影存檔</span>
+          <span class="save-text" id="recSaveText">預設：系統「影片」資料夾</span>
+          <div class="save-btns">
+            <button class="btn dark" id="btnPickRecDir">指定錄影目錄...</button>
+            <button class="btn ghost" id="btnResetRecDir">重設為預設</button>
           </div>
         </div>
       </section>

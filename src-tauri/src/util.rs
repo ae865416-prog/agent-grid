@@ -98,9 +98,13 @@ pub fn pick_video_blocking(app: &AppHandle, start_dir: Option<&str>) -> Option<P
     rx.recv().ok().flatten().and_then(|p| p.into_path().ok())
 }
 
-pub fn pick_dir_blocking(app: &AppHandle, start_dir: Option<&str>) -> Option<PathBuf> {
+pub fn pick_dir_blocking(
+    app: &AppHandle,
+    start_dir: Option<&str>,
+    title: &str,
+) -> Option<PathBuf> {
     let (tx, rx) = std::sync::mpsc::channel();
-    let mut builder = app.dialog().file().set_title("選擇輸出目錄");
+    let mut builder = app.dialog().file().set_title(title);
     if let Some(dir) = start_dir {
         if std::path::Path::new(dir).is_dir() {
             builder = builder.set_directory(dir);

@@ -63,10 +63,14 @@ pub struct AppConfig {
     pub rec_fps: u32,
     /// "native" | "1080" | "720"
     pub rec_resolution: String,
-    /// "mp4" | "mkv" | "webm"
+    /// "mp4" | "mp4hevc" | "mov" | "mkv" | "webm"
     pub rec_format: String,
     /// 全域停止熱鍵（預設 F9）
     pub hotkey: HotkeyDef,
+    /// 錄製電腦系統聲音（WASAPI loopback，預設播放裝置）
+    pub audio_system: bool,
+    /// 錄製麥克風（預設錄音裝置）
+    pub audio_mic: bool,
 
     // ── 抽幀 / 排版 ──
     /// 1 / 2 / 3 / 4 / 5 / 8
@@ -78,7 +82,13 @@ pub struct AppConfig {
     pub sensitivity: f64,
 
     // ── 自動化 ──
+    /// 舊版單一開關。只為了讓舊 `config.json` 平滑升級：
+    /// 寫檔時會同步成另外兩個的 OR，新版程式不再讀它。
     pub auto_convert: bool,
+    /// 選檔 / 拖曳影片後直接轉成網格圖
+    pub auto_convert_file: bool,
+    /// 錄影結束後直接轉成網格圖
+    pub auto_convert_recording: bool,
     pub open_folder: bool,
 
     // ── 局部裁切（0.0 ~ 1.0 的相對座標）──
@@ -86,7 +96,10 @@ pub struct AppConfig {
     pub roi: [f64; 4],
 
     // ── 輸出 ──
+    /// 網格圖組輸出目錄（null = 影片旁）
     pub output_dir: Option<String>,
+    /// 錄影存檔目錄（null = 系統「影片」資料夾）
+    pub record_dir: Option<String>,
     /// 上次選檔的資料夾（對話框起點）
     pub last_dir: Option<String>,
 
@@ -102,6 +115,8 @@ impl Default for AppConfig {
             rec_resolution: "native".into(),
             rec_format: "mp4".into(),
             hotkey: HotkeyDef::default(),
+            audio_system: false,
+            audio_mic: false,
 
             fps: 1,
             grid: "3x4".into(),
@@ -109,12 +124,15 @@ impl Default for AppConfig {
             sensitivity: 0.1,
 
             auto_convert: true,
+            auto_convert_file: true,
+            auto_convert_recording: true,
             open_folder: true,
 
             roi_enabled: false,
             roi: [0.0, 0.0, 1.0, 1.0],
 
             output_dir: None,
+            record_dir: None,
             last_dir: None,
 
             window_pos: None,
@@ -137,7 +155,10 @@ impl AppConfig {
         if !matches!(self.rec_resolution.as_str(), "native" | "1080" | "720") {
             self.rec_resolution = "native".into();
         }
-        if !matches!(self.rec_format.as_str(), "mp4" | "mkv" | "webm") {
+        if !matches!(
+            self.rec_format.as_str(),
+            "mp4" | "mp4hevc" | "mov" | "mkv" | "webm"
+        ) {
             self.rec_format = "mp4".into();
         }
         if !(self.sensitivity > 0.0 && self.sensitivity <= 100.0) {
@@ -145,6 +166,26 @@ impl AppConfig {
         }
         if self.hotkey.code.trim().is_empty() {
             self.hotkey = HotkeyDef::default();
+        }
+
+        // 舊欄位只當相容用，永遠跟兩個新開關保持同步（給舊版程式讀的）
+        self.auto_convert = self.auto_convert_file || self.auto_convert_recording;
+
+        if self
+            .output_dir
+            .as_deref()
+            .map(|d| d.trim().is_empty())
+            .unwrap_or(false)
+        {
+            self.output_dir = None;
+        }
+        if self
+            .record_dir
+            .as_deref()
+            .map(|d| d.trim().is_empty())
+            .unwrap_or(false)
+        {
+            self.record_dir = None;
         }
 
         let [x0, y0, x1, y1] = self.roi;
@@ -188,13 +229,45 @@ pub fn config_path() -> PathBuf {
     }
 }
 
+/// 解析設定文字（含舊版升級與 BOM 容錯）。抽成純函式方便測試。
+pub fn parse(text: &str) -> AppConfig {
+    // 使用者用記事本之類的編輯過會多出 BOM，不剝掉的話整份設定會被當成壞檔
+    let text = text.trim_start_matches('\u{feff}');
+    // 先解析成 Value，才看得出「這份設定是不是舊版寫的」——自動化開關要靠這個平滑升級
+    match serde_json::from_str::<serde_json::Value>(text) {
+        Ok(raw) => match serde_json::from_value::<AppConfig>(raw.clone()) {
+            Ok(mut parsed) => {
+                let legacy = raw
+                    .get("autoConvert")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(parsed.auto_convert);
+                // 舊設定只有一顆 autoConvert：兩個新開關都繼承它
+                if raw.get("autoConvertFile").is_none() {
+                    parsed.auto_convert_file = legacy;
+                }
+                if raw.get("autoConvertRecording").is_none() {
+                    parsed.auto_convert_recording = legacy;
+                }
+                parsed
+            }
+            Err(e) => {
+                crate::util::trace(&format!("[config] 欄位解析失敗，改用預設值：{e}"));
+                AppConfig::default()
+            }
+        },
+        Err(e) => {
+            crate::util::trace(&format!("[config] JSON 壞掉，改用預設值：{e}"));
+            AppConfig::default()
+        }
+    }
+}
+
 pub fn load() -> AppConfig {
     let path = config_path();
     let existed = path.exists();
-    let mut cfg = if let Ok(text) = std::fs::read_to_string(&path) {
-        serde_json::from_str::<AppConfig>(&text).unwrap_or_default()
-    } else {
-        AppConfig::default()
+    let mut cfg = match std::fs::read_to_string(&path) {
+        Ok(text) => parse(&text),
+        Err(_) => AppConfig::default(),
     };
     cfg.sanitize();
     if !existed {
@@ -262,5 +335,72 @@ mod tests {
         };
         cfg.sanitize();
         assert!(cfg.window_pos.is_none());
+    }
+
+    #[test]
+    fn sanitize_rejects_unknown_rec_format() {
+        let mut cfg = AppConfig {
+            rec_format: "avi".into(),
+            ..AppConfig::default()
+        };
+        cfg.sanitize();
+        assert_eq!(cfg.rec_format, "mp4");
+
+        for ok in ["mp4", "mp4hevc", "mov", "mkv", "webm"] {
+            let mut c = AppConfig {
+                rec_format: ok.into(),
+                ..AppConfig::default()
+            };
+            c.sanitize();
+            assert_eq!(c.rec_format, ok);
+        }
+    }
+
+    #[test]
+    fn legacy_auto_convert_is_split_into_two() {
+        let cfg = parse(r#"{ "autoConvert": false }"#);
+        assert!(!cfg.auto_convert_file);
+        assert!(!cfg.auto_convert_recording);
+
+        let fresh = parse(r#"{ "autoConvert": true, "autoConvertFile": false }"#);
+        assert!(!fresh.auto_convert_file);
+        assert!(fresh.auto_convert_recording);
+    }
+
+    #[test]
+    fn bom_prefixed_config_still_parses() {
+        let cfg = parse("\u{feff}{ \"recResolution\": \"720\", \"audioSystem\": true }");
+        assert_eq!(cfg.rec_resolution, "720");
+        assert!(cfg.audio_system);
+    }
+
+    #[test]
+    fn broken_json_falls_back_to_default() {
+        let cfg = parse("{ this is not json");
+        assert_eq!(cfg.rec_format, "mp4");
+        assert_eq!(cfg.rec_resolution, "native");
+    }
+
+    #[test]
+    fn legacy_flag_stays_in_sync() {
+        let mut cfg = AppConfig {
+            auto_convert_file: false,
+            auto_convert_recording: true,
+            ..AppConfig::default()
+        };
+        cfg.sanitize();
+        assert!(cfg.auto_convert);
+    }
+
+    #[test]
+    fn blank_dirs_are_dropped() {
+        let mut cfg = AppConfig {
+            output_dir: Some("   ".into()),
+            record_dir: Some("".into()),
+            ..AppConfig::default()
+        };
+        cfg.sanitize();
+        assert!(cfg.output_dir.is_none());
+        assert!(cfg.record_dir.is_none());
     }
 }

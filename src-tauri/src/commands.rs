@@ -69,7 +69,24 @@ pub async fn pick_output_dir(app: AppHandle, state: State<'_, AppState>) -> Resu
         .output_dir
         .clone()
         .or_else(|| state.config.lock().last_dir.clone());
-    Ok(util::pick_dir_blocking(&app, start.as_deref()).map(|p| p.to_string_lossy().to_string()))
+    Ok(util::pick_dir_blocking(&app, start.as_deref(), "選擇網格圖組輸出目錄")
+        .map(|p| p.to_string_lossy().to_string()))
+}
+
+/// 獨立於網格圖組的「錄影存檔目錄」。
+#[tauri::command]
+pub async fn pick_record_dir(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Option<String>, String> {
+    let start = state
+        .config
+        .lock()
+        .record_dir
+        .clone()
+        .or_else(|| state.config.lock().last_dir.clone());
+    Ok(util::pick_dir_blocking(&app, start.as_deref(), "選擇錄影存檔目錄")
+        .map(|p| p.to_string_lossy().to_string()))
 }
 
 #[tauri::command]
@@ -421,8 +438,10 @@ fn run_convert(
 
 // ── 螢幕錄影 ──────────────────────────────────────────────
 
+/// 錄影存檔資料夾：有指定 `recordDir` 就用它，否則系統「影片」資料夾。
+/// （跟網格圖組的 `outputDir` 是兩套，互不影響）
 fn recording_dir(cfg: &AppConfig) -> PathBuf {
-    match cfg.output_dir.as_deref() {
+    match cfg.record_dir.as_deref() {
         Some(d) if !d.trim().is_empty() => PathBuf::from(d),
         _ => dirs::video_dir().unwrap_or_else(|| PathBuf::from(".")),
     }
@@ -548,12 +567,21 @@ fn start_full_flow(app: &AppHandle, config: &AppConfig) -> Result<(), String> {
     show_recbar(app)?;
     util::trace("[full] recbar ok, starting wgc");
 
-    let started = recorder::start(raw.clone(), config.rec_fps, size).map_err(|e| e.to_string())?;
-    util::trace("[full] wgc started");
+    // mp4hevc → 要求 MF 用 HEVC 編碼；系統缺「HEVC 視訊擴充」時會自動降級成 H.264
+    let hevc = config.rec_format == "mp4hevc";
+    let started = recorder::start(raw.clone(), config.rec_fps, size, hevc)
+        .map_err(|e| e.to_string())?;
+    util::trace(&format!("[full] wgc started (要求 HEVC = {hevc})"));
 
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.minimize();
     }
+
+    let audio = start_audio(config, &raw);
+    let audio_note = audio
+        .as_ref()
+        .map(|a| a.notes.join("；"))
+        .filter(|s| !s.is_empty());
 
     *app.state::<AppState>().recorder.lock() = Some(crate::RecordingSession {
         rec: crate::ActiveRec::Full(started),
@@ -561,7 +589,16 @@ fn start_full_flow(app: &AppHandle, config: &AppConfig) -> Result<(), String> {
         format: config.rec_format.clone(),
         started_at: std::time::Instant::now(),
         is_area: false,
+        audio,
     });
+
+    let mut message = format!(
+        "錄影中 · {}x{} · {}fps · 熱鍵停止",
+        size.0, size.1, config.rec_fps
+    );
+    if let Some(n) = &audio_note {
+        message.push_str(&format!("（{n}）"));
+    }
 
     let _ = app.emit(
         "recording-state",
@@ -569,10 +606,28 @@ fn start_full_flow(app: &AppHandle, config: &AppConfig) -> Result<(), String> {
             "recording": true,
             "size": [size.0, size.1],
             "fps": config.rec_fps,
-            "message": format!("錄影中 · {}x{} · {}fps · 熱鍵停止", size.0, size.1, config.rec_fps),
+            "message": message,
         }),
     );
     Ok(())
+}
+
+/// 依設定啟動音訊擷取（系統聲 / 麥克風）。兩者都沒勾就回 None。
+///
+/// 音訊一律先錄成跟影片同名的 `.wav`，停止後再 `-c:v copy -c:a aac` 合併；
+/// 這樣全螢幕（MF）與區域（ffmpeg）兩條管線可以共用同一套邏輯。
+fn start_audio(config: &AppConfig, raw_video: &std::path::Path) -> Option<crate::audio::AudioMixer> {
+    if !config.audio_system && !config.audio_mic {
+        return None;
+    }
+    let wav = raw_video.with_extension("wav");
+    let mixer = crate::audio::AudioMixer::start(config.audio_system, config.audio_mic, &wav);
+    util::trace(&format!(
+        "[audio] system={} mic={} active={} notes={:?}",
+        config.audio_system, config.audio_mic, mixer.active, mixer.notes
+    ));
+    // 即使一路都沒開起來也放進 session：stop 會是 no-op，finish 會發現沒有 WAV
+    Some(mixer)
 }
 
 /// 區域：先開遮罩等使用者拉框
@@ -666,7 +721,7 @@ pub fn apply_region(app: AppHandle, rect: serde_json::Value) -> Result<(), Strin
     Ok(())
 }
 
-fn start_area_recording(app: AppHandle, region: ffmpeg_rec::Region) -> Result<(), String> {
+pub(crate) fn start_area_recording(app: AppHandle, region: ffmpeg_rec::Region) -> Result<(), String> {
     util::trace(&format!(
         "[area] start region={}x{} at {},{}",
         region.w, region.h, region.x, region.y
@@ -701,6 +756,7 @@ fn start_area_recording(app: AppHandle, region: ffmpeg_rec::Region) -> Result<()
         region,
         config.rec_fps,
         scale_to,
+        config.rec_format == "mp4hevc",
         &raw,
     ) {
         Ok(r) => r,
@@ -710,7 +766,16 @@ fn start_area_recording(app: AppHandle, region: ffmpeg_rec::Region) -> Result<()
             return Err(e.to_string());
         }
     };
-    util::trace(&format!("[area] ffmpeg started nvenc={}", rec.nvenc));
+    util::trace(&format!(
+        "[area] ffmpeg started codec={} hw={}",
+        rec.codec, rec.hw
+    ));
+
+    let audio = start_audio(&config, &raw);
+    let audio_note = audio
+        .as_ref()
+        .map(|a| a.notes.join("；"))
+        .filter(|s| !s.is_empty());
 
     *state.recorder.lock() = Some(crate::RecordingSession {
         rec: crate::ActiveRec::Area(rec),
@@ -718,7 +783,13 @@ fn start_area_recording(app: AppHandle, region: ffmpeg_rec::Region) -> Result<()
         format: config.rec_format.clone(),
         started_at: std::time::Instant::now(),
         is_area: true,
+        audio,
     });
+
+    let mut message = format!("錄影中（區域 {}x{}）· 熱鍵停止", region.w, region.h);
+    if let Some(n) = &audio_note {
+        message.push_str(&format!("（{n}）"));
+    }
 
     let _ = app.emit(
         "recording-state",
@@ -726,7 +797,7 @@ fn start_area_recording(app: AppHandle, region: ffmpeg_rec::Region) -> Result<()
             "recording": true,
             "area": [region.x, region.y, region.w, region.h],
             "fps": config.rec_fps,
-            "message": format!("錄影中（區域 {}x{}）· 熱鍵停止", region.w, region.h),
+            "message": message,
         }),
     );
     Ok(())
@@ -774,11 +845,22 @@ pub fn stop_recording(app: AppHandle) -> Result<(), String> {
     let handle = app.clone();
     std::thread::spawn(move || {
         let payload = match finish_recording(session) {
-            Ok(path) => serde_json::json!({
-                "ok": true,
-                "videoPath": path.to_string_lossy(),
-                "message": format!("錄影完成：{}", path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default()),
-            }),
+            Ok((path, note)) => {
+                let name = path
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                let mut message = format!("錄影完成：{name}");
+                if let Some(n) = &note {
+                    message.push_str(&format!("（{n}）"));
+                }
+                serde_json::json!({
+                    "ok": true,
+                    "videoPath": path.to_string_lossy(),
+                    "message": message,
+                    "note": note,
+                })
+            }
             Err(e) => serde_json::json!({ "ok": false, "message": e.to_string() }),
         };
         let _ = handle.emit("recording-done", payload);
@@ -787,54 +869,127 @@ pub fn stop_recording(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-fn finish_recording(session: crate::RecordingSession) -> anyhow::Result<PathBuf> {
+/// 收尾：停掉擷取 → 依設定 remux / 轉檔 → 回傳 (最終檔路徑, 給使用者看的提示)
+fn finish_recording(
+    session: crate::RecordingSession,
+) -> anyhow::Result<(PathBuf, Option<String>)> {
     let crate::RecordingSession {
         rec,
         raw_path,
         format,
+        audio,
         ..
     } = session;
 
-    match rec {
-        crate::ActiveRec::Full(r) => recorder::stop(r)?,
-        crate::ActiveRec::Area(r) => r.stop()?,
+    // 先把音軌收乾淨（會補完 WAV header）。音訊出任何事都不影響影片。
+    let mut notes: Vec<String> = Vec::new();
+    let wav_path = audio.as_ref().map(|a| a.path.clone());
+    if let Some(mut a) = audio {
+        notes.extend(a.notes.iter().cloned());
+        a.stop();
     }
 
-    let final_path = match format.as_str() {
-        "mkv" => {
-            let out = raw_path.with_extension("mkv");
-            run_ffmpeg(&raw_path, &out, &["-c", "copy"])?;
-            let _ = std::fs::remove_file(&raw_path);
-            out
+    // 先記下實際用的編碼，才知道有沒有發生「要求 HEVC 卻降級」的情況
+    let downgrade_note = match rec {
+        crate::ActiveRec::Full(r) => {
+            let used = r.codec_used.lock().clone();
+            let requested = r.hevc_requested;
+            recorder::stop(r)?;
+            (requested && used != "hevc").then(|| "系統缺少 HEVC 編碼器，已改用 H.264".to_string())
         }
-        "webm" => {
-            let out = raw_path.with_extension("webm");
-            run_ffmpeg(
-                &raw_path,
-                &out,
-                &[
-                    "-c:v",
-                    "libvpx-vp9",
-                    "-b:v",
-                    "0",
-                    "-crf",
-                    "32",
-                    "-row-mt",
-                    "1",
-                    "-cpu-used",
-                    "4",
-                ],
-            )?;
-            let _ = std::fs::remove_file(&raw_path);
-            out
+        crate::ActiveRec::Area(r) => {
+            let note = r
+                .hevc_downgraded()
+                .then(|| "找不到可用的 HEVC 編碼器，已改用 H.264".to_string());
+            r.stop()?;
+            note
         }
-        _ => raw_path.clone(),
+    };
+    if let Some(n) = downgrade_note {
+        notes.push(n);
+    }
+
+    let has_audio = wav_path
+        .as_ref()
+        .map(|p| std::fs::metadata(p).map(|m| m.len() > 44).unwrap_or(false))
+        .unwrap_or(false);
+
+    let target_ext = match format.as_str() {
+        "mov" => "mov",
+        "mkv" => "mkv",
+        "webm" => "webm",
+        _ => "mp4",
     };
 
-    Ok(final_path)
+    // 沒有音訊、格式又是 mp4 家族 → 原始檔就是成品，不用再跑一次 ffmpeg
+    if !has_audio && target_ext == "mp4" {
+        return Ok((raw_path, join_notes(notes)));
+    }
+
+    let final_path = raw_path.with_extension(target_ext);
+    let stem = raw_path
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "recording".into());
+    // 先輸出到 .part 暫名，成功才換掉原始檔，失敗時至少影片還留著
+    let tmp_out = raw_path.with_file_name(format!("{stem}.part.{target_ext}"));
+
+    let is_webm = target_ext == "webm";
+    let wants_faststart = target_ext == "mp4" || target_ext == "mov";
+
+    let mut args: Vec<&str> = vec!["-map", "0:v:0"];
+    if has_audio {
+        args.extend(["-map", "1:a:0"]);
+    }
+    if is_webm {
+        // webm 只能走 VP9（/Opus），影像一定要重編碼
+        args.extend([
+            "-c:v", "libvpx-vp9", "-b:v", "0", "-crf", "32", "-row-mt", "1", "-cpu-used", "4",
+        ]);
+        if has_audio {
+            args.extend(["-c:a", "libopus", "-b:a", "128k", "-shortest"]);
+        }
+    } else {
+        // mp4/mp4hevc/mov/mkv：影像零重編碼，只換容器或加音軌
+        args.extend(["-c:v", "copy"]);
+        if has_audio {
+            args.extend(["-c:a", "aac", "-b:a", "192k", "-shortest"]);
+        }
+        if wants_faststart {
+            args.extend(["-movflags", "+faststart"]);
+        }
+    }
+
+    run_ffmpeg(&raw_path, wav_path.as_deref(), &tmp_out, &args)?;
+
+    let _ = std::fs::remove_file(&raw_path);
+    if final_path != tmp_out {
+        let _ = std::fs::remove_file(&final_path);
+        std::fs::rename(&tmp_out, &final_path)
+            .with_context(|| format!("把暫存檔改名成 {} 失敗", final_path.display()))?;
+    }
+    if let Some(w) = &wav_path {
+        let _ = std::fs::remove_file(w);
+    }
+
+    Ok((final_path, join_notes(notes)))
 }
 
-fn run_ffmpeg(input: &std::path::Path, output: &std::path::Path, args: &[&str]) -> anyhow::Result<()> {
+fn join_notes(notes: Vec<String>) -> Option<String> {
+    let s = notes
+        .into_iter()
+        .filter(|n| !n.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("；");
+    (!s.is_empty()).then_some(s)
+}
+
+fn run_ffmpeg(
+    input: &std::path::Path,
+    audio: Option<&std::path::Path>,
+    output: &std::path::Path,
+    args: &[&str],
+) -> anyhow::Result<()> {
     let exe = ffmpeg::ensure()?;
     let mut cmd = std::process::Command::new(exe);
     #[cfg(windows)]
@@ -842,9 +997,12 @@ fn run_ffmpeg(input: &std::path::Path, output: &std::path::Path, args: &[&str]) 
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000);
     }
+    cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
+        .arg(input);
+    if let Some(a) = audio {
+        cmd.arg("-i").arg(a);
+    }
     let status = cmd
-        .args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
-        .arg(input)
         .args(args)
         .arg(output)
         .status()

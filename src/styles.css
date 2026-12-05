@@ -361,7 +361,14 @@ html, body {
 .roi-coord.on { color: #d8a2aa; }
 
 /* ── 儲存位置 ─────────────────────────────────────────────── */
-.save-row { justify-content: space-between; gap: 18px; }
+.save-row { justify-content: space-between; gap: 14px; }
+.save-label {
+  flex: 0 0 auto;
+  min-width: 62px;
+  color: var(--faint);
+  font-size: 12.5px;
+  letter-spacing: 0.3px;
+}
 .save-text {
   color: var(--txt);
   font-size: 14px;

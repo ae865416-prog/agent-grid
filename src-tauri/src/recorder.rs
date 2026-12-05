@@ -1,4 +1,4 @@
-//! 螢幕錄影：Windows Graphics Capture（含滑鼠游標）+ Media Foundation H.264 硬體編碼。
+//! 螢幕錄影：Windows Graphics Capture（含滑鼠游標）+ Media Foundation H.264/H.265 硬體編碼。
 //!
 //! 停止流程刻意拆成「外部旗標 + 共用 encoder」：
 //! - `stop` 旗標讓 handler 不再送新幀
@@ -27,6 +27,8 @@ use windows_capture::settings::{
 
 pub type HandlerError = Box<dyn std::error::Error + Send + Sync>;
 pub type SharedEncoder = Arc<Mutex<Option<VideoEncoder>>>;
+/// 記錄「實際上用哪種編碼器建成功的」：`"hevc"` 或 `"h264"`。
+pub type SharedCodec = Arc<Mutex<String>>;
 
 pub struct RecFlags {
     pub width: u32,
@@ -35,6 +37,10 @@ pub struct RecFlags {
     pub path: PathBuf,
     pub encoder: SharedEncoder,
     pub stop: Arc<AtomicBool>,
+    /// 要求用 HEVC（H.265）
+    pub hevc: bool,
+    /// 實際建成功的編碼；HEVC 不可用而降級時這裡會是 `"h264"`
+    pub codec_used: SharedCodec,
 }
 
 pub struct ScreenRecorder {
@@ -48,17 +54,44 @@ impl GraphicsCaptureApiHandler for ScreenRecorder {
 
     fn new(ctx: CapContext<Self::Flags>) -> std::result::Result<Self, Self::Error> {
         let flags = &ctx.flags;
-        let encoder = VideoEncoder::new(
-            VideoSettingsBuilder::new(flags.width, flags.height)
-                .sub_type(VideoSettingsSubType::H264)
-                .frame_rate(flags.fps)
-                .bitrate(bitrate_for(flags.width, flags.height, flags.fps)),
-            AudioSettingsBuilder::new().disabled(true),
-            ContainerSettingsBuilder::new().sub_type(ContainerSettingsSubType::MPEG4),
-            &flags.path,
-        )
-        .map_err(|e| anyhow!("建立編碼器失敗：{e}"))?;
+        let build = |sub: VideoSettingsSubType| {
+            VideoEncoder::new(
+                VideoSettingsBuilder::new(flags.width, flags.height)
+                    .sub_type(sub)
+                    .frame_rate(flags.fps)
+                    .bitrate(bitrate_for(flags.width, flags.height, flags.fps)),
+                AudioSettingsBuilder::new().disabled(true),
+                ContainerSettingsBuilder::new().sub_type(ContainerSettingsSubType::MPEG4),
+                &flags.path,
+            )
+        };
 
+        // 系統沒有「HEVC 視訊擴充」時 VideoEncoder::new(HEVC) 會直接失敗。
+        // 這裡降級回 H.264 並記錄下來，不能讓整段錄影掛掉。
+        //
+        // 注意：一定要用 if/else 分流，不能寫 `match (hevc, build(HEVC))`——
+        // 那會在 hevc=false 時也先把 HEVC 建起來，把輸出檔案鎖住，
+        // 接著 H.264 就開不了同一個檔案（os error 32）。
+        let (encoder, used) = if flags.hevc {
+            match build(VideoSettingsSubType::HEVC) {
+                Ok(enc) => (enc, "hevc"),
+                Err(e) => {
+                    log::warn!("HEVC 編碼器不可用（{e}），降級回 H.264");
+                    (
+                        build(VideoSettingsSubType::H264)
+                            .map_err(|e| anyhow!("建立編碼器失敗：{e}"))?,
+                        "h264",
+                    )
+                }
+            }
+        } else {
+            (
+                build(VideoSettingsSubType::H264).map_err(|e| anyhow!("建立編碼器失敗：{e}"))?,
+                "h264",
+            )
+        };
+
+        *flags.codec_used.lock() = used.to_string();
         *flags.encoder.lock() = Some(encoder);
 
         Ok(Self {
@@ -99,6 +132,17 @@ pub struct StartedRecording {
     pub encoder: SharedEncoder,
     pub stop: Arc<AtomicBool>,
     pub size: (u32, u32),
+    /// 實際使用的編碼（"hevc" / "h264"）
+    pub codec_used: SharedCodec,
+    /// 使用者要求的是不是 HEVC（用來判斷有沒有發生降級）
+    pub hevc_requested: bool,
+}
+
+impl StartedRecording {
+    /// 要求 HEVC 但實際只拿到 H.264 → 有降級
+    pub fn hevc_downgraded(&self) -> bool {
+        self.hevc_requested && self.codec_used.lock().as_str() != "hevc"
+    }
 }
 
 /// 螢幕像素尺寸（純 Win32，不碰 WinRT / COM，可安全在 IPC 執行緒呼叫）。
@@ -129,12 +173,13 @@ pub fn target_size(resolution: &str) -> Result<(u32, u32)> {
     })
 }
 
-/// 開始錄製主螢幕。`path` 是 mp4 原始檔路徑。
-pub fn start(path: PathBuf, fps: u32, size: (u32, u32)) -> Result<StartedRecording> {
+/// 開始錄製主螢幕。`path` 是 mp4 原始檔路徑；`hevc` 決定要 H.265 還是 H.264。
+pub fn start(path: PathBuf, fps: u32, size: (u32, u32), hevc: bool) -> Result<StartedRecording> {
     let monitor = Monitor::primary().map_err(|e| anyhow!("抓不到主螢幕：{e}"))?;
 
     let encoder: SharedEncoder = Arc::new(Mutex::new(None));
     let stop = Arc::new(AtomicBool::new(false));
+    let codec_used: SharedCodec = Arc::new(Mutex::new("h264".to_string()));
 
     let flags = RecFlags {
         width: size.0,
@@ -143,6 +188,8 @@ pub fn start(path: PathBuf, fps: u32, size: (u32, u32)) -> Result<StartedRecordi
         path,
         encoder: encoder.clone(),
         stop: stop.clone(),
+        hevc,
+        codec_used: codec_used.clone(),
     };
 
     let settings = Settings::new(
@@ -165,6 +212,8 @@ pub fn start(path: PathBuf, fps: u32, size: (u32, u32)) -> Result<StartedRecordi
         encoder,
         stop,
         size,
+        codec_used,
+        hevc_requested: hevc,
     })
 }
 
@@ -213,7 +262,7 @@ mod tests {
         let path = std::path::PathBuf::from("../artifacts/test_rec.mp4");
         let _ = std::fs::remove_file(&path);
 
-        let started = start(path.clone(), 30, (1280, 720)).expect("啟動錄影失敗");
+        let started = start(path.clone(), 30, (1280, 720), false).expect("啟動錄影失敗");
         println!("recording 3s ...");
         std::thread::sleep(Duration::from_secs(3));
         stop(started).expect("停止錄影失敗");

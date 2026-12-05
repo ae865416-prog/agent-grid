@@ -1,3 +1,4 @@
+mod audio;
 mod commands;
 mod config;
 mod engine;
@@ -26,8 +27,9 @@ pub struct RecordingSession {
     pub format: String,
     pub started_at: Instant,
     pub is_area: bool,
+    /// 有勾選音訊才會有值；停止時要先收它，再跟影片合併
+    pub audio: Option<audio::AudioMixer>,
 }
-
 /// ROI 框選視窗要用的上下文
 #[derive(Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -235,6 +237,7 @@ pub fn run() {
             commands::save_config,
             commands::pick_video,
             commands::pick_output_dir,
+            commands::pick_record_dir,
             commands::open_output_dir,
             commands::cancel_convert,
             commands::pick_roi,
@@ -296,6 +299,42 @@ pub fn run() {
                     }
                     if std::env::var("AGENTGRID_TEST_RECBAR").is_ok() {
                         let _ = commands::show_recbar(&handle);
+                    }
+                    // 自動錄影 N 秒後停止（驗證錄影 / 音訊 / 格式轉換用）
+                    if let Ok(secs) = std::env::var("AGENTGRID_TEST_RECORD") {
+                        let h = handle.clone();
+                        let secs: u64 = secs.parse().unwrap_or(3);
+                        std::thread::spawn(move || {
+                            let config = h.state::<AppState>().config.lock().clone();
+                            if let Err(e) = commands::start_recording(h.clone(), false, config) {
+                                trace(&format!("[test] start_recording err {e}"));
+                                return;
+                            }
+                            std::thread::sleep(std::time::Duration::from_secs(secs));
+                            if let Err(e) = commands::stop_recording(h) {
+                                trace(&format!("[test] stop_recording err {e}"));
+                            }
+                        });
+                    }
+                    // 自動「區域」錄影 N 秒（跳過拉框遮罩，驗證 gdigrab + 音訊合併）
+                    if let Ok(secs) = std::env::var("AGENTGRID_TEST_RECORD_AREA") {
+                        let h = handle.clone();
+                        let secs: u64 = secs.parse().unwrap_or(3);
+                        std::thread::spawn(move || {
+                            let Some(region) = ffmpeg_rec::Region::normalize(200, 200, 640, 480)
+                            else {
+                                trace("[test] bad test region");
+                                return;
+                            };
+                            if let Err(e) = commands::start_area_recording(h.clone(), region) {
+                                trace(&format!("[test] area start err {e}"));
+                                return;
+                            }
+                            std::thread::sleep(std::time::Duration::from_secs(secs));
+                            if let Err(e) = commands::stop_recording(h) {
+                                trace(&format!("[test] area stop err {e}"));
+                            }
+                        });
                     }
                     // 模擬使用者回報的重現步驟：先跑一次完整轉檔，完成後立刻點「框選範圍」。
                     // 這是原本必死的時機窗（轉檔剛結束、主執行緒正在收 UI 事件）。

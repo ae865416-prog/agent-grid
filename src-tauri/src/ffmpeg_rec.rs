@@ -1,13 +1,13 @@
 //! 區域錄影：直接用 ffmpeg 的 gdigrab 只抓選取範圍（+ 滑鼠游標），
-//! 編碼優先走 NVENC（RTX 卡），失敗才退回 libx264。
+//! H.264/H.265 優先走 NVENC（RTX 卡），失敗才退回 libx264 / libx265。
 //!
 //! 停止方式是把 `q` 寫進 ffmpeg 的 stdin，讓它自己收尾（moov 才會寫乾淨）。
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{OnceLock, Arc};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use anyhow::{anyhow, Result};
@@ -39,7 +39,7 @@ impl Region {
         Some(Self { x, y, w, h })
     }
 
-    /// 抓取用的邊長（gdigrab 需要偶數，h264 也是）
+    /// 抓取用的邊長（gdigrab 需要偶數，h264/h265 也是）
     pub fn even_size(&self) -> (i32, i32) {
         ((self.w / 2) * 2, (self.h / 2) * 2)
     }
@@ -50,8 +50,20 @@ pub struct FfmpegRecorder {
     pub path: PathBuf,
     pub region: Region,
     pub started: Instant,
-    pub nvenc: bool,
+    /// 實際使用的編碼：`"h264"` / `"hevc"`
+    pub codec: String,
+    /// 是不是走 NVENC（硬體）
+    pub hw: bool,
+    /// 使用者要求的編碼（用來判斷有沒有降級）
+    pub codec_requested: String,
     stop_flag: Arc<AtomicBool>,
+}
+
+impl FfmpegRecorder {
+    /// 要求 HEVC 但實際只拿到 H.264 → 有降級
+    pub fn hevc_downgraded(&self) -> bool {
+        self.codec_requested == "hevc" && self.codec != "hevc"
+    }
 }
 
 fn cmd_base(exe: &Path) -> Command {
@@ -61,39 +73,56 @@ fn cmd_base(exe: &Path) -> Command {
     cmd
 }
 
-/// NVENC 是否可用（只偵測一次）。
+/// 用 lavfi 的 0.2 秒空畫面測某個編碼器能不能跑。
+fn probe_encoder(exe: &Path, name: &str) -> bool {
+    let mut cmd = cmd_base(exe);
+    cmd.args([
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        "nullsrc=s=256x144:d=0.2",
+        "-c:v",
+        name,
+        "-f",
+        "null",
+        "-",
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null());
+    cmd.status().map(|s| s.success()).unwrap_or(false)
+}
+
+/// H.264 NVENC 是否可用（只偵測一次）。
 pub fn has_nvenc(exe: &Path) -> bool {
     static CACHE: OnceLock<bool> = OnceLock::new();
-    *CACHE.get_or_init(|| {
-        let mut cmd = cmd_base(exe);
-        cmd.args([
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-f",
-            "lavfi",
-            "-i",
-            "nullsrc=s=256x144:d=0.2",
-            "-c:v",
-            "h264_nvenc",
-            "-f",
-            "null",
-            "-",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-        cmd.status().map(|s| s.success()).unwrap_or(false)
-    })
+    *CACHE.get_or_init(|| probe_encoder(exe, "h264_nvenc"))
+}
+
+/// H.265 NVENC 是否可用（只偵測一次）。
+pub fn has_hevc_nvenc(exe: &Path) -> bool {
+    static CACHE: OnceLock<bool> = OnceLock::new();
+    *CACHE.get_or_init(|| probe_encoder(exe, "hevc_nvenc"))
+}
+
+/// 軟體 libx265 是否可用（只偵測一次）。
+pub fn has_libx265(exe: &Path) -> bool {
+    static CACHE: OnceLock<bool> = OnceLock::new();
+    *CACHE.get_or_init(|| probe_encoder(exe, "libx265"))
 }
 
 impl FfmpegRecorder {
     /// `scale_to_height`：例如 Some(1080) 就把區域等比縮到高 1080
+    /// `hevc`：要求 H.265（沒有可用編碼器時自動降級成 H.264）
     pub fn start(
         exe: &Path,
         region: Region,
         fps: u32,
         scale_to_height: Option<u32>,
+        hevc: bool,
         out: &Path,
     ) -> Result<Self> {
         let (w, h) = region.even_size();
@@ -101,7 +130,20 @@ impl FfmpegRecorder {
             return Err(anyhow!("選取範圍太小"));
         }
 
-        let nvenc = has_nvenc(exe);
+        // 先挑編碼器：HEVC 優先 NVENC，其次 libx265；都沒有就降回 H.264
+        let (codec, hw) = if hevc {
+            if has_hevc_nvenc(exe) {
+                ("hevc", true)
+            } else if has_libx265(exe) {
+                ("hevc", false)
+            } else {
+                log::warn!("沒有可用的 HEVC 編碼器，區域錄影降級回 H.264");
+                ("h264", has_nvenc(exe))
+            }
+        } else {
+            ("h264", has_nvenc(exe))
+        };
+
         let fps_s = fps.to_string();
         let ox = region.x.to_string();
         let oy = region.y.to_string();
@@ -137,11 +179,16 @@ impl FfmpegRecorder {
             &vf,
         ]);
 
-        if nvenc {
-            cmd.args(["-c:v", "h264_nvenc", "-preset", "p5", "-rc", "vbr", "-cq", "23"]);
-        } else {
-            cmd.args(["-c:v", "libx264", "-preset", "veryfast", "-crf", "20"]);
-        }
+        match (codec, hw) {
+            ("hevc", true) => cmd.args([
+                "-c:v", "hevc_nvenc", "-preset", "p5", "-rc", "vbr", "-cq", "26",
+            ]),
+            ("hevc", false) => cmd.args([
+                "-c:v", "libx265", "-preset", "veryfast", "-crf", "28", "-tag:v", "hvc1",
+            ]),
+            (_, true) => cmd.args(["-c:v", "h264_nvenc", "-preset", "p5", "-rc", "vbr", "-cq", "23"]),
+            _ => cmd.args(["-c:v", "libx264", "-preset", "veryfast", "-crf", "20"]),
+        };
         cmd.args(["-pix_fmt", "yuv420p", "-movflags", "+faststart"]);
         cmd.arg(out);
 
@@ -156,7 +203,9 @@ impl FfmpegRecorder {
             path: out.to_path_buf(),
             region,
             started: Instant::now(),
-            nvenc,
+            codec: codec.to_string(),
+            hw,
+            codec_requested: if hevc { "hevc" } else { "h264" }.to_string(),
             stop_flag: Arc::new(AtomicBool::new(false)),
         })
     }
@@ -208,7 +257,7 @@ mod tests {
         assert_eq!(r.even_size(), (100, 54));
     }
 
-    /// 真的錄 3 秒指定區域，驗證 gdigrab + NVENC 收尾正常。
+    /// 真的錄 3 秒指定區域，驗證 gdigrab 收尾正常。
     /// `cargo test --lib record_region_three_seconds -- --ignored --nocapture`
     #[test]
     #[ignore]
@@ -221,8 +270,39 @@ mod tests {
         let _ = std::fs::remove_file(&path);
 
         let region = Region::normalize(120, 120, 640, 480).unwrap();
-        let rec = FfmpegRecorder::start(&exe, region, 30, None, &path).expect("啟動區域錄影失敗");
-        println!("nvenc = {}", rec.nvenc);
+        let rec =
+            FfmpegRecorder::start(&exe, region, 30, None, false, &path).expect("啟動區域錄影失敗");
+        println!("codec = {} hw = {}", rec.codec, rec.hw);
+        std::thread::sleep(Duration::from_secs(3));
+        rec.stop().expect("停止失敗");
+
+        let len = std::fs::metadata(&path).expect("沒有輸出檔").len();
+        println!("size = {len} bytes");
+        assert!(len > 20_000, "檔案太小：{len}");
+    }
+
+    /// 真的錄 3 秒「要求 HEVC」的區域，確認編碼器挑選或降級都正常。
+    /// `cargo test --lib record_region_hevc_three_seconds -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn record_region_hevc_three_seconds() {
+        use std::time::Duration;
+
+        let exe = crate::engine::ffmpeg::ensure().expect("ffmpeg 不可用");
+        std::fs::create_dir_all("../artifacts").ok();
+        let path = PathBuf::from("../artifacts/test_region_hevc.mp4");
+        let _ = std::fs::remove_file(&path);
+
+        let region = Region::normalize(120, 120, 640, 480).unwrap();
+        let rec =
+            FfmpegRecorder::start(&exe, region, 30, None, true, &path).expect("啟動區域錄影失敗");
+        println!(
+            "codec = {} hw = {} requested = {} downgraded = {}",
+            rec.codec,
+            rec.hw,
+            rec.codec_requested,
+            rec.hevc_downgraded()
+        );
         std::thread::sleep(Duration::from_secs(3));
         rec.stop().expect("停止失敗");
 

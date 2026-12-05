@@ -16,15 +16,19 @@
     recResolution: 'native',
     recFormat: 'mp4',
     hotkey: { code: 'F9', ctrl: false, alt: false, shift: false },
+    audioSystem: false,
+    audioMic: false,
     fps: 1,
     grid: '3x4',
     smartFilter: true,
     sensitivity: 0.1,
-    autoConvert: true,
+    autoConvertFile: true,
+    autoConvertRecording: true,
     openFolder: true,
     roiEnabled: false,
     roi: [0, 0, 1, 1],
     outputDir: null,
+    recordDir: null,
     lastDir: null,
     windowPos: null,
   };
@@ -47,6 +51,8 @@
     $('recFps').value = String(config.recFps);
     $('recRes').value = config.recResolution;
     $('recFormat').value = config.recFormat;
+    $('audioSystem').checked = !!config.audioSystem;
+    $('audioMic').checked = !!config.audioMic;
 
     $('fps').value = String(config.fps);
     $('grid').value = config.grid;
@@ -54,7 +60,8 @@
     $('sensitivity').value = String(config.sensitivity);
     $('sensitivity').disabled = !config.smartFilter;
 
-    $('autoConvert').checked = !!config.autoConvert;
+    $('autoConvertFile').checked = !!config.autoConvertFile;
+    $('autoConvertRecording').checked = !!config.autoConvertRecording;
     $('openFolder').checked = !!config.openFolder;
 
     $('roiEnabled').checked = !!config.roiEnabled;
@@ -62,6 +69,7 @@
     renderRoi(config.roi, config.roiEnabled);
 
     renderSavePath();
+    renderRecSavePath();
     renderHotkey();
   }
 
@@ -85,21 +93,39 @@
     }
   }
 
+  function renderRecSavePath() {
+    const el = $('recSaveText');
+    if (!el) return;
+    if (config.recordDir) {
+      el.textContent = '指定目錄：' + config.recordDir;
+      el.classList.add('custom');
+      el.title = config.recordDir;
+    } else {
+      el.textContent = '預設：系統「影片」資料夾';
+      el.classList.remove('custom');
+      el.title = '';
+    }
+  }
+
   function readConfigFromUi() {
     return {
       recFps: Number($('recFps').value),
       recResolution: $('recRes').value,
       recFormat: $('recFormat').value,
       hotkey: config.hotkey,
+      audioSystem: $('audioSystem').checked,
+      audioMic: $('audioMic').checked,
       fps: Number($('fps').value),
       grid: $('grid').value,
       smartFilter: $('smartFilter').checked,
       sensitivity: Number($('sensitivity').value),
-      autoConvert: $('autoConvert').checked,
+      autoConvertFile: $('autoConvertFile').checked,
+      autoConvertRecording: $('autoConvertRecording').checked,
       openFolder: $('openFolder').checked,
       roiEnabled: $('roiEnabled').checked,
       roi: config.roi,
       outputDir: config.outputDir,
+      recordDir: config.recordDir,
       lastDir: config.lastDir,
       windowPos: config.windowPos,
     };
@@ -214,8 +240,15 @@
     return `${v.toFixed(v >= 100 || i === 0 ? 0 : 1)} ${u[i]}`;
   }
 
-  function onVideoPicked(path, meta) {
+  /**
+   * 載入一支影片。`opts.fromRecording` 決定自動轉換要看哪個開關：
+   * - 選檔 / 拖曳 → autoConvertFile
+   * - 錄影結束     → autoConvertRecording
+   * 兩個都不勾就是純錄影機：只存影片、不切圖。
+   */
+  function onVideoPicked(path, meta, opts = {}) {
     if (!path) return;
+    const fromRecording = !!opts.fromRecording;
     currentVideo = path;
     const name = basename(path);
     $('fiName').textContent = name;
@@ -228,8 +261,11 @@
     $('btnOpen').disabled = false;
     setStatus('已載入 ' + name, 'ok');
 
-    if (config.autoConvert) {
+    const auto = fromRecording ? config.autoConvertRecording : config.autoConvertFile;
+    if (auto) {
       startConvert();
+    } else if (fromRecording) {
+      setStatus('影片已存檔，可手動按「開始轉換」', 'ok');
     }
   }
 
@@ -377,13 +413,34 @@
     setStatus('儲存位置已重設為預設');
   }
 
+  async function pickRecDir() {
+    if (!invoke) return;
+    try {
+      const dir = await invoke('pick_record_dir');
+      if (dir) {
+        config.recordDir = dir;
+        renderRecSavePath();
+        await persist();
+      }
+    } catch (e) {
+      setStatus(String(e), 'err');
+    }
+  }
+
+  async function resetRecDir() {
+    config.recordDir = null;
+    renderRecSavePath();
+    await persist();
+    setStatus('錄影存檔位置已重設為預設（系統「影片」資料夾）');
+  }
+
   // ── 初始化 ────────────────────────────────────────────────
   function bind() {
     ['recFps', 'recRes', 'recFormat', 'fps', 'grid', 'sensitivity'].forEach((id) =>
       $(id).addEventListener('change', scheduleSave)
     );
-    ['smartFilter', 'autoConvert', 'openFolder'].forEach((id) =>
-      $(id).addEventListener('change', scheduleSave)
+    ['smartFilter', 'autoConvertFile', 'autoConvertRecording', 'openFolder', 'audioSystem', 'audioMic'].forEach(
+      (id) => $(id).addEventListener('change', scheduleSave)
     );
 
     $('smartFilter').addEventListener('change', (e) => {
@@ -414,6 +471,8 @@
     $('btnOpen').addEventListener('click', openFolder);
     $('btnPickDir').addEventListener('click', pickDir);
     $('btnResetDir').addEventListener('click', resetDir);
+    $('btnPickRecDir').addEventListener('click', pickRecDir);
+    $('btnResetRecDir').addEventListener('click', resetRecDir);
     $('btnRecFull').addEventListener('click', () => startRecording(false));
     $('btnRecArea').addEventListener('click', () => startRecording(true));
 
@@ -515,7 +574,7 @@
       $('btnRecArea').disabled = false;
       $('btnRecFull').classList.remove('recording');
       if (payload?.ok && payload.videoPath) {
-        onVideoPicked(payload.videoPath, '剛錄好的影片');
+        onVideoPicked(payload.videoPath, '剛錄好的影片', { fromRecording: true });
       } else {
         setStatus(payload?.message || '錄影失敗', 'err');
         $('btnConvert').disabled = !currentVideo;
