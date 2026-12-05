@@ -332,6 +332,7 @@ pub fn run() {
             commands::start_convert,
             commands::start_recording,
             commands::start_window_recording,
+            commands::pick_window_to_record,
             commands::list_capture_windows,
             commands::stop_recording,
             commands::cancel_region,
@@ -394,6 +395,9 @@ pub fn run() {
                     std::thread::sleep(std::time::Duration::from_millis(1800));
                     if std::env::var("AGENTGRID_TEST_OVERLAY").is_ok() {
                         let _ = region_overlay::show(handle.clone());
+                    }
+                    if std::env::var("AGENTGRID_TEST_WINPICKER").is_ok() {
+                        let _ = commands::pick_window_to_record(handle.clone());
                     }
                     if std::env::var("AGENTGRID_TEST_RECBAR").is_ok() {
                         let _ = commands::show_recbar(&handle);

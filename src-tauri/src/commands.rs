@@ -871,6 +871,8 @@ pub fn start_window_recording(app: AppHandle, hwnd: i64) -> Result<(), String> {
         if let Err(e) = start_window_inner(&handle, hwnd as isize, &config) {
             util::trace(&format!("[window] failed: {e}"));
             close_recbar(&handle);
+            // 選窗階段主視窗是縮小的，失敗一定要還原，不然使用者會以為程式消失了
+            restore_main_window(&handle);
             let _ = handle.emit(
                 "recording-state",
                 serde_json::json!({ "recording": false, "message": e }),
@@ -878,6 +880,37 @@ pub fn start_window_recording(app: AppHandle, hwnd: i64) -> Result<(), String> {
         }
     });
     Ok(())
+}
+
+/// 視窗錄影：縮小主視窗、開原生的懸停選窗遮罩（見 `region_overlay::show_window_picker`）。
+/// 遮罩會自己偵測游標底下的視窗、亮紅框，點一下就開始錄。
+#[tauri::command]
+pub fn pick_window_to_record(app: AppHandle) -> Result<(), String> {
+    if app.state::<AppState>().recorder.lock().is_some() {
+        return Err("已經在錄影了".into());
+    }
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.minimize();
+    }
+    if let Err(e) = crate::region_overlay::show_window_picker(app.clone()) {
+        restore_main_window(&app);
+        return Err(e);
+    }
+    let _ = app.emit(
+        "recording-state",
+        serde_json::json!({
+            "recording": false,
+            "message": "點選要錄影的視窗（Esc / 右鍵取消）",
+        }),
+    );
+    Ok(())
+}
+
+fn restore_main_window(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.unminimize();
+        let _ = w.set_focus();
+    }
 }
 
 /// 鎖定單一視窗錄影：WGC 直接抓那個視窗，尺寸自動貼合。
