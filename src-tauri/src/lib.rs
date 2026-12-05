@@ -386,6 +386,33 @@ pub fn run() {
                             trace("[test] roi apply eval sent");
                         }
                     }
+                    // P0 驗證：自動叫一次目錄 / 選檔對話框，確認整窗不會被鎖死
+                    // 用法：AGENTGRID_TEST_PICKDIR=output|record|video
+                    if let Ok(which) = std::env::var("AGENTGRID_TEST_PICKDIR") {
+                        let h = handle.clone();
+                        std::thread::spawn(move || {
+                            std::thread::sleep(std::time::Duration::from_millis(1200));
+                            trace(&format!("[test] pickdir start `{which}`"));
+                            let res: Result<Option<String>, String> = if which == "record" {
+                                let st = h.state::<AppState>();
+                                tauri::async_runtime::block_on(commands::pick_record_dir(
+                                    h.clone(),
+                                    st,
+                                ))
+                            } else if which == "video" {
+                                let st = h.state::<AppState>();
+                                tauri::async_runtime::block_on(commands::pick_video(h.clone(), st))
+                                    .map(|v| v.map(|x| x.path))
+                            } else {
+                                let st = h.state::<AppState>();
+                                tauri::async_runtime::block_on(commands::pick_output_dir(
+                                    h.clone(),
+                                    st,
+                                ))
+                            };
+                            trace(&format!("[test] pickdir done -> {res:?}"));
+                        });
+                    }
                 });
             }
             let _ = app
@@ -421,6 +448,25 @@ mod tests {
     fn none_means_center() {
         let work = [0, 0, 1920, 1080];
         assert_eq!(decide_position(work, 800, 600, None), (560, 240));
+    }
+
+    /// P0 回歸守門：起始資料夾取值必須只碰一次鎖，優先序也要對。
+    ///
+    /// 舊寫法 `lock().output_dir.clone().or_else(|| lock().last_dir.clone())` 會在同一行
+    /// 對 parking_lot::Mutex 再 lock 一次，同執行緒直接死鎖，整窗凍住。
+    #[test]
+    fn dialog_start_dir_prefers_configured_then_last() {
+        let out = Some("D:\\out".to_string());
+        let last = Some("D:\\videos".to_string());
+        assert_eq!(
+            commands::dialog_start_dir(&out, &last),
+            Some("D:\\out".to_string())
+        );
+        assert_eq!(
+            commands::dialog_start_dir(&None, &last),
+            Some("D:\\videos".to_string())
+        );
+        assert_eq!(commands::dialog_start_dir(&None, &None), None);
     }
 
     /// 前端捕捉的是 KeyboardEvent.code，名稱必須能被 global-hotkey 的 Code 解析。

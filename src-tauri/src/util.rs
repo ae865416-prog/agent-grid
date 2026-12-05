@@ -105,10 +105,13 @@ pub fn pick_dir_blocking(
 ) -> Option<PathBuf> {
     let (tx, rx) = std::sync::mpsc::channel();
     let mut builder = app.dialog().file().set_title(title);
-    if let Some(dir) = start_dir {
-        if std::path::Path::new(dir).is_dir() {
+    match start_dir {
+        Some(dir) if std::path::Path::new(dir).is_dir() => {
+            trace(&format!("[dialog] `{title}` 起始目錄 = {dir}"));
             builder = builder.set_directory(dir);
         }
+        Some(dir) => trace(&format!("[dialog] `{title}` 起始目錄不存在，走預設：{dir}")),
+        None => trace(&format!("[dialog] `{title}` 沒有起始目錄，走預設")),
     }
     builder.pick_folder(move |p| {
         let _ = tx.send(p);

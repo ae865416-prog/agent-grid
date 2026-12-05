@@ -32,12 +32,19 @@ pub fn save_config(state: State<'_, AppState>, config: AppConfig) -> Result<(), 
 #[tauri::command]
 pub async fn pick_video(app: AppHandle, state: State<'_, AppState>) -> Result<Option<VideoPicked>, String> {
     let start = state.config.lock().last_dir.clone();
-    let path = util::pick_video_blocking(&app, start.as_deref());
+    // 阻塞式對話框一律丟到 blocking pool，絕不佔住 async worker 或 IPC 執行緒
+    let bg_app = app.clone();
+    let path = tauri::async_runtime::spawn_blocking(move || {
+        util::pick_video_blocking(&bg_app, start.as_deref())
+    })
+    .await
+    .map_err(|e| format!("開啟選檔對話框失敗：{e}"))?;
 
     if let Some(p) = &path {
         // 記住這次選檔的資料夾，下次對話框直接開這裡
         if let Some(dir) = p.parent() {
-            let mut cfg = state.config.lock();
+            let st = app.state::<AppState>();
+            let mut cfg = st.config.lock();
             cfg.last_dir = Some(dir.to_string_lossy().to_string());
             let snapshot = cfg.clone();
             drop(cfg);
@@ -61,16 +68,33 @@ pub async fn pick_video(app: AppHandle, state: State<'_, AppState>) -> Result<Op
     }))
 }
 
+/// 對話框起始資料夾：優先沿用該欄位已設定的目錄，否則退回上次選檔的資料夾。
+///
+/// 抽成純函式是刻意的——`config` 是 `parking_lot::Mutex`，不可重入。
+/// 以前寫成 `state.config.lock().output_dir.clone().or_else(|| state.config.lock()...)`，
+/// 第一個 guard 是暫存值、活到整行結束，`or_else` 就對同一把鎖再 lock 一次，
+/// 同執行緒自己把自己鎖死（P0：兩顆目錄按鈕一點就整窗凍住）。
+pub(crate) fn dialog_start_dir(
+    preferred: &Option<String>,
+    last_dir: &Option<String>,
+) -> Option<String> {
+    preferred.clone().or_else(|| last_dir.clone())
+}
+
 #[tauri::command]
 pub async fn pick_output_dir(app: AppHandle, state: State<'_, AppState>) -> Result<Option<String>, String> {
-    let start = state
-        .config
-        .lock()
-        .output_dir
-        .clone()
-        .or_else(|| state.config.lock().last_dir.clone());
-    Ok(util::pick_dir_blocking(&app, start.as_deref(), "選擇網格圖組輸出目錄")
-        .map(|p| p.to_string_lossy().to_string()))
+    // 一把 guard 只 lock 一次，取值全部交給 dialog_start_dir
+    let start = {
+        let cfg = state.config.lock();
+        dialog_start_dir(&cfg.output_dir, &cfg.last_dir)
+    };
+    let bg_app = app.clone();
+    let picked = tauri::async_runtime::spawn_blocking(move || {
+        util::pick_dir_blocking(&bg_app, start.as_deref(), "選擇網格圖組輸出目錄")
+    })
+    .await
+    .map_err(|e| format!("開啟資料夾對話框失敗：{e}"))?;
+    Ok(picked.map(|p| p.to_string_lossy().to_string()))
 }
 
 /// 獨立於網格圖組的「錄影存檔目錄」。
@@ -79,14 +103,17 @@ pub async fn pick_record_dir(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<Option<String>, String> {
-    let start = state
-        .config
-        .lock()
-        .record_dir
-        .clone()
-        .or_else(|| state.config.lock().last_dir.clone());
-    Ok(util::pick_dir_blocking(&app, start.as_deref(), "選擇錄影存檔目錄")
-        .map(|p| p.to_string_lossy().to_string()))
+    let start = {
+        let cfg = state.config.lock();
+        dialog_start_dir(&cfg.record_dir, &cfg.last_dir)
+    };
+    let bg_app = app.clone();
+    let picked = tauri::async_runtime::spawn_blocking(move || {
+        util::pick_dir_blocking(&bg_app, start.as_deref(), "選擇錄影存檔目錄")
+    })
+    .await
+    .map_err(|e| format!("開啟資料夾對話框失敗：{e}"))?;
+    Ok(picked.map(|p| p.to_string_lossy().to_string()))
 }
 
 #[tauri::command]
