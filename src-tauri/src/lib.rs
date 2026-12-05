@@ -1,0 +1,359 @@
+mod commands;
+mod config;
+mod engine;
+mod ffmpeg_rec;
+mod recorder;
+mod util;
+
+pub use util::VideoPicked;
+
+use std::sync::{atomic::AtomicBool, Arc};
+use std::time::Instant;
+
+use parking_lot::Mutex;
+use tauri::{Emitter, Manager};
+use util::trace;
+
+/// 正在錄影的來源：全螢幕走 WGC，區域走 ffmpeg/gdigrab。
+pub enum ActiveRec {
+    Full(recorder::StartedRecording),
+    Area(ffmpeg_rec::FfmpegRecorder),
+}
+
+pub struct RecordingSession {
+    pub rec: ActiveRec,
+    pub raw_path: std::path::PathBuf,
+    pub format: String,
+    pub started_at: Instant,
+    pub is_area: bool,
+}
+
+/// ROI 框選視窗要用的上下文
+#[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoiContext {
+    pub frame_path: String,
+    pub roi: [f64; 4],
+    pub video: String,
+}
+
+pub struct AppState {
+    pub app: tauri::AppHandle,
+    pub config: Mutex<config::AppConfig>,
+    pub current_video: Mutex<Option<String>>,
+    pub last_output_dir: Mutex<Option<String>>,
+    pub cancel: Arc<AtomicBool>,
+    pub recorder: Mutex<Option<RecordingSession>>,
+    pub roi_context: Mutex<Option<RoiContext>>,
+    /// 錄影啟動流程中的防重入鎖（啟動要丟到背景執行緒，避免 IPC 執行緒碰 WinRT 死鎖）
+    pub starting: AtomicBool,
+}
+
+/// 決定視窗左上角：記住的位置若還在工作區內就沿用，否則置中。
+/// `work` = [left, top, right, bottom]
+fn decide_position(work: [i32; 4], w: i32, h: i32, saved: Option<[i32; 2]>) -> (i32, i32) {
+    let [left, top, right, bottom] = work;
+    let aw = right - left;
+    let ah = bottom - top;
+    let centered = (left + (aw - w) / 2, top + (ah - h) / 2);
+
+    match saved {
+        Some([sx, sy]) => {
+            // 水平要有半個視窗在螢幕內、垂直至少露出 40px 才採用
+            let visible = sx + w / 2 > left
+                && sx + w / 2 < right
+                && sy >= top - 8
+                && sy + 40 < bottom;
+            if visible {
+                (sx, sy)
+            } else {
+                centered
+            }
+        }
+        None => centered,
+    }
+}
+
+fn fit_window(win: &tauri::WebviewWindow, saved: Option<[i32; 2]>) {
+    #[cfg(target_os = "windows")]
+    unsafe {
+        use windows::Win32::Foundation::{HWND, RECT};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetWindowRect, SetWindowPos, SWP_NOACTIVATE, SWP_NOZORDER,
+        };
+
+        let raw = match win.hwnd() {
+            Ok(h) => h,
+            Err(e) => {
+                trace(&format!("[fit] hwnd err {e}"));
+                return;
+            }
+        };
+        let hwnd = HWND(raw.0);
+
+        let mut wr = RECT::default();
+        if GetWindowRect(hwnd, &mut wr).is_err() {
+            trace("[fit] GetWindowRect err");
+            return;
+        }
+        let w = wr.right - wr.left;
+        let mut h = wr.bottom - wr.top;
+
+        // 用 Win32 的工作區（DPI aware 後即為真實物理像素，且已扣掉工作列）
+        let mon = windows::Win32::Graphics::Gdi::MonitorFromWindow(
+            hwnd,
+            windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST,
+        );
+        let mut mi = windows::Win32::Graphics::Gdi::MONITORINFO {
+            cbSize: std::mem::size_of::<windows::Win32::Graphics::Gdi::MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !windows::Win32::Graphics::Gdi::GetMonitorInfoW(mon, &mut mi).as_bool() {
+            trace("[fit] GetMonitorInfoW err");
+            return;
+        }
+
+        let wa = mi.rcWork;
+        let aw = wa.right - wa.left;
+        let ah = wa.bottom - wa.top;
+        trace(&format!("[fit] work={aw}x{ah} at ({},{}) win={w}x{h}", wa.left, wa.top));
+
+        if h > ah {
+            h = ah;
+        }
+
+        // 有記住位置就沿用（只要還落在工作區內），否則置中
+        let (x, y) = decide_position(
+            [wa.left, wa.top, wa.right, wa.bottom],
+            w,
+            h,
+            saved,
+        );
+        trace(&format!("[fit] saved={saved:?} -> ({x},{y})"));
+
+        match SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE) {
+            Ok(()) => trace(&format!("[fit] set -> ({x},{y}) {w}x{h}")),
+            Err(e) => trace(&format!("[fit] SetWindowPos err {e}")),
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (win, saved);
+    }
+}
+
+/// 記住視窗被拖到哪（拖曳中會連續觸發，用 900ms 節流寫檔）。
+fn watch_window_position(win: &tauri::WebviewWindow, handle: tauri::AppHandle) {
+    let last_write = Arc::new(Mutex::new(
+        Instant::now() - std::time::Duration::from_secs(30),
+    ));
+    win.on_window_event(move |event| {
+        if let tauri::WindowEvent::Moved(pos) = event {
+            let state = handle.state::<AppState>();
+            let mut cfg = state.config.lock();
+            cfg.window_pos = Some([pos.x, pos.y]);
+
+            let mut last = last_write.lock();
+            if last.elapsed() > std::time::Duration::from_millis(900) {
+                *last = Instant::now();
+                let snapshot = cfg.clone();
+                drop(last);
+                drop(cfg);
+                let _ = config::save(&snapshot);
+            }
+        }
+    });
+}
+
+/// 重新註冊全域熱鍵（停止錄影）。回傳實際套用的顯示字串。
+pub fn apply_hotkey(
+    app: &tauri::AppHandle,
+    def: &config::HotkeyDef,
+) -> Result<String, String> {
+    use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
+
+    let code: Code = def
+        .code
+        .parse()
+        .map_err(|_| format!("不支援的按鍵：{}", def.code))?;
+
+    let mut mods = Modifiers::empty();
+    if def.ctrl {
+        mods |= Modifiers::CONTROL;
+    }
+    if def.alt {
+        mods |= Modifiers::ALT;
+    }
+    if def.shift {
+        mods |= Modifiers::SHIFT;
+    }
+    let shortcut = Shortcut::new(if mods.is_empty() { None } else { Some(mods) }, code);
+
+    let gs = app.global_shortcut();
+    gs.unregister_all().map_err(|e| e.to_string())?;
+    gs.on_shortcut(shortcut, move |app, _sc, event| {
+        if event.state() != ShortcutState::Pressed {
+            return;
+        }
+        let recording = app.state::<AppState>().recorder.lock().is_some();
+        if recording {
+            if let Err(e) = commands::stop_recording(app.clone()) {
+                log::warn!("熱鍵停止錄影失敗：{e}");
+            }
+        } else {
+            let _ = app.emit("hotkey-stop", ());
+        }
+    })
+    .map_err(|e| format!("熱鍵註冊失敗（可能被其他程式占用）：{e}"))?;
+
+    Ok(def.label())
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+
+    // 必須在任何視窗建立前宣告 Per-Monitor V2，
+    // 否則 150% 縮放下整個視窗會被系統當成 96dpi 放大，座標系也會錯（3840x2160）。
+    #[cfg(target_os = "windows")]
+    unsafe {
+        use windows::Win32::UI::HiDpi::{
+            SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        };
+        let ok = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        trace(&format!("[dpi] set context ok={}", ok.is_ok()));
+    }
+
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+        .invoke_handler(tauri::generate_handler![
+            commands::get_config,
+            commands::save_config,
+            commands::pick_video,
+            commands::pick_output_dir,
+            commands::open_output_dir,
+            commands::cancel_convert,
+            commands::pick_roi,
+            commands::start_convert,
+            commands::start_recording,
+            commands::stop_recording,
+            commands::apply_region,
+            commands::cancel_region,
+            commands::get_roi_context,
+            commands::apply_roi,
+            commands::cancel_roi,
+            commands::set_hotkey,
+            commands::reset_config,
+        ])
+        .setup(|app| {
+            let cfg = config::load();
+            let saved_pos = cfg.window_pos;
+            let hotkey = cfg.hotkey.clone();
+
+            app.manage(AppState {
+                app: app.handle().clone(),
+                config: Mutex::new(cfg),
+                current_video: Mutex::new(None),
+                last_output_dir: Mutex::new(None),
+                cancel: Arc::new(AtomicBool::new(false)),
+                recorder: Mutex::new(None),
+                roi_context: Mutex::new(None),
+                starting: AtomicBool::new(false),
+            });
+
+            if let Some(win) = app.get_webview_window("main") {
+                // 等視窗掛上螢幕後再定位（Win32 呼叫本身跨執行緒安全）。
+                let w = win.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(600));
+                    trace("[fit] thread start");
+                    fit_window(&w, saved_pos);
+                });
+                watch_window_position(&win, app.handle().clone());
+            }
+
+            if let Err(e) = apply_hotkey(app.handle(), &hotkey) {
+                log::warn!("熱鍵註冊失敗（{}），改用預設 F9：{e}", hotkey.label());
+                let fallback = config::HotkeyDef::default();
+                if let Err(e2) = apply_hotkey(app.handle(), &fallback) {
+                    log::warn!("連 F9 都註冊不了：{e2}");
+                }
+            }
+
+            // 開發期驗證用：帶環境變數啟動可直接開框選遮罩
+            #[cfg(debug_assertions)]
+            {
+                let handle = app.handle().clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(1800));
+                    if std::env::var("AGENTGRID_TEST_OVERLAY").is_ok() {
+                        let _ = commands::show_region_overlay(&handle);
+                    }
+                    if std::env::var("AGENTGRID_TEST_RECBAR").is_ok() {
+                        let _ = commands::show_recbar(&handle);
+                    }
+                    if let Ok(vp) = std::env::var("AGENTGRID_TEST_ROI") {
+                        let state = handle.state::<AppState>();
+                        let _ = commands::pick_roi(handle.clone(), vp, state);
+                    }
+                    if std::env::var("AGENTGRID_TEST_ROI_APPLY").is_ok() {
+                        std::thread::sleep(std::time::Duration::from_millis(2500));
+                        if let Some(w) = handle.get_webview_window("roi") {
+                            let _ = w.eval("window.__testApply && window.__testApply()");
+                            trace("[test] roi apply eval sent");
+                        }
+                    }
+                });
+            }
+            let _ = app
+                .app_handle()
+                .emit("app-ready", serde_json::json!({ "version": env!("CARGO_PKG_VERSION") }));
+            Ok(())
+        })
+        .run(tauri::generate_context!())
+        .expect("AgentGrid 啟動失敗");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saved_position_is_reused_when_visible() {
+        let work = [0, 0, 3840, 2100];
+        assert_eq!(
+            decide_position(work, 1192, 1346, Some([100, 100])),
+            (100, 100)
+        );
+    }
+
+    #[test]
+    fn offscreen_position_falls_back_to_center() {
+        let work = [0, 0, 3840, 2100];
+        let (x, y) = decide_position(work, 1192, 1346, Some([9999, 100]));
+        assert_eq!((x, y), ((3840 - 1192) / 2, (2100 - 1346) / 2));
+    }
+
+    #[test]
+    fn none_means_center() {
+        let work = [0, 0, 1920, 1080];
+        assert_eq!(decide_position(work, 800, 600, None), (560, 240));
+    }
+
+    /// 前端捕捉的是 KeyboardEvent.code，名稱必須能被 global-hotkey 的 Code 解析。
+    #[test]
+    fn frontend_codes_parse_as_hotkey_codes() {
+        use tauri_plugin_global_shortcut::Code;
+        for code in [
+            "F9", "F1", "F12", "KeyR", "Digit1", "Numpad5", "PrintScreen", "Home", "End",
+            "PageUp", "PageDown", "Insert", "Delete", "Space", "Tab", "ArrowUp",
+        ] {
+            assert!(
+                code.parse::<Code>().is_ok(),
+                "KeyboardEvent.code `{code}` 無法解析成熱鍵"
+            );
+        }
+    }
+}

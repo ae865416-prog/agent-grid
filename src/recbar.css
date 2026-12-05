@@ -1,0 +1,67 @@
+/* 浮動錄影控制條 */
+* { box-sizing: border-box; }
+
+html, body {
+  margin: 0;
+  height: 100%;
+  background: #1a1a1d;
+  overflow: hidden;
+  font-family: "Segoe UI", "Microsoft JhengHei UI", "Noto Sans TC", system-ui, sans-serif;
+  user-select: none;
+}
+
+.bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 100%;
+  padding: 0 10px 0 14px;
+  background: #1a1a1d;
+  border: 1px solid #3a3a43;
+}
+
+.dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: #f2485b;
+  flex: 0 0 auto;
+  animation: pulse 1.1s ease-in-out infinite;
+}
+@keyframes pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.25; }
+}
+
+.time {
+  font-size: 17px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 1px;
+  color: #ececef;
+  min-width: 58px;
+}
+
+.hint {
+  font-size: 11.5px;
+  color: #7c7c86;
+  white-space: nowrap;
+}
+
+.stop {
+  margin-left: auto;
+  height: 30px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 8px;
+  background: #f2485b;
+  color: #fff;
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 700;
+  letter-spacing: 0.3px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.stop:hover:not(:disabled) { background: #ff5a6b; }
+.stop:disabled { opacity: 0.5; cursor: default; }

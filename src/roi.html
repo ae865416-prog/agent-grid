@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8" />
+  <title>框選範圍</title>
+  <link rel="stylesheet" href="roi.css" />
+</head>
+<body>
+  <header class="bar">
+    <span class="title">拖曳出要保留的範圍</span>
+    <span class="coord" id="coord">x 0.0%~100.0%　y 0.0%~100.0%</span>
+    <span class="spacer"></span>
+    <button class="btn ghost" id="btnReset">重設全畫面</button>
+    <button class="btn dark" id="btnCancel">取消</button>
+    <button class="btn primary" id="btnOk">套用</button>
+  </header>
+
+  <div class="stage" id="stage">
+    <img id="frame" alt="影片第一幀" draggable="false" />
+    <div class="sel" id="sel" hidden><span class="size" id="size"></span></div>
+  </div>
+
+  <div class="empty" id="empty" hidden>讀不到影片第一幀，請換一支影片再試。</div>
+
+  <script src="roi.js"></script>
+</body>
+</html>

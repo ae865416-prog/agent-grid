@@ -1,0 +1,785 @@
+use std::path::PathBuf;
+use std::sync::atomic::Ordering;
+
+use anyhow::Context;
+use tauri::{AppHandle, Emitter, Manager, State};
+
+use crate::config::{self, AppConfig};
+use crate::engine::{compose, decode, ffmpeg};
+use crate::ffmpeg_rec;
+use crate::recorder;
+use crate::util;
+use crate::{AppState, VideoPicked};
+
+#[tauri::command]
+pub fn get_config(state: State<'_, AppState>) -> AppConfig {
+    state.config.lock().clone()
+}
+
+#[tauri::command]
+pub fn save_config(state: State<'_, AppState>, config: AppConfig) -> Result<(), String> {
+    let mut next = config;
+    next.sanitize();
+    let mut guard = state.config.lock();
+    // 這兩個由後端自己維護，前端儲存設定時不要蓋掉
+    next.window_pos = guard.window_pos;
+    next.last_dir = guard.last_dir.clone();
+    *guard = next.clone();
+    drop(guard);
+    config::save(&next).map_err(|e| format!("設定存檔失敗：{e}"))
+}
+
+#[tauri::command]
+pub async fn pick_video(app: AppHandle, state: State<'_, AppState>) -> Result<Option<VideoPicked>, String> {
+    let start = state.config.lock().last_dir.clone();
+    let path = util::pick_video_blocking(&app, start.as_deref());
+
+    if let Some(p) = &path {
+        // 記住這次選檔的資料夾，下次對話框直接開這裡
+        if let Some(dir) = p.parent() {
+            let mut cfg = state.config.lock();
+            cfg.last_dir = Some(dir.to_string_lossy().to_string());
+            let snapshot = cfg.clone();
+            drop(cfg);
+            let _ = config::save(&snapshot);
+        }
+    }
+
+    Ok(path.map(|p| {
+        let meta = std::fs::metadata(&p)
+            .map(|m| util::human_size(m.len()))
+            .unwrap_or_default();
+        let meta = if meta.is_empty() {
+            "影片".to_string()
+        } else {
+            format!("{meta} · 影片")
+        };
+        VideoPicked {
+            path: p.to_string_lossy().to_string(),
+            meta,
+        }
+    }))
+}
+
+#[tauri::command]
+pub async fn pick_output_dir(app: AppHandle, state: State<'_, AppState>) -> Result<Option<String>, String> {
+    let start = state
+        .config
+        .lock()
+        .output_dir
+        .clone()
+        .or_else(|| state.config.lock().last_dir.clone());
+    Ok(util::pick_dir_blocking(&app, start.as_deref()).map(|p| p.to_string_lossy().to_string()))
+}
+
+#[tauri::command]
+pub fn set_hotkey(
+    app: AppHandle,
+    hotkey: crate::config::HotkeyDef,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    let label = crate::apply_hotkey(&app, &hotkey)?;
+    let snapshot = {
+        let mut cfg = state.config.lock();
+        cfg.hotkey = hotkey;
+        cfg.clone()
+    };
+    config::save(&snapshot).map_err(|e| format!("設定存檔失敗：{e}"))?;
+    Ok(label)
+}
+
+#[tauri::command]
+pub fn reset_config(app: AppHandle, state: State<'_, AppState>) -> Result<AppConfig, String> {
+    let next = {
+        let mut cfg = state.config.lock();
+        cfg.reset_keep_position();
+        cfg.clone()
+    };
+    config::save(&next).map_err(|e| format!("設定存檔失敗：{e}"))?;
+    if let Err(e) = crate::apply_hotkey(&app, &next.hotkey) {
+        log::warn!("還原預設後重設熱鍵失敗：{e}");
+    }
+    Ok(next)
+}
+
+#[tauri::command]
+pub fn open_output_dir(
+    video_path: Option<String>,
+    config: AppConfig,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    if let Some(last) = state.last_output_dir.lock().clone() {
+        if std::path::Path::new(&last).exists() {
+            return util::open_folder(std::path::Path::new(&last)).map_err(|e| e.to_string());
+        }
+    }
+    let Some(vp) = video_path else {
+        return Err("還沒有選影片".into());
+    };
+    let dir = util::resolve_output_dir(std::path::Path::new(&vp), &config);
+    util::open_folder(&dir).map_err(|e| e.to_string())
+}
+
+// ── ROI 框選視窗 ──────────────────────────────────────────
+
+#[tauri::command]
+pub fn pick_roi(
+    app: AppHandle,
+    video_path: String,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let video = PathBuf::from(&video_path);
+    if !video.exists() {
+        return Err("找不到影片檔".into());
+    }
+
+    let exe = ffmpeg::ensure().map_err(|e| e.to_string())?;
+    let dir = std::env::temp_dir().join("AgentGrid");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let frame = dir.join("roi_frame.png");
+    let _ = std::fs::remove_file(&frame);
+
+    let mut cmd = std::process::Command::new(exe);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let status = cmd
+        .args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
+        .arg(&video)
+        .args(["-frames:v", "1", "-update", "1"])
+        .arg(&frame)
+        .status()
+        .map_err(|e| format!("抽第一幀失敗：{e}"))?;
+
+    if !status.success() || !frame.exists() {
+        return Err("抽不到影片第一幀，可能檔案損毀".into());
+    }
+
+    let roi = state.config.lock().roi;
+    *state.roi_context.lock() = Some(crate::RoiContext {
+        frame_path: frame.to_string_lossy().to_string(),
+        roi,
+        video: video_path,
+    });
+
+    if let Some(w) = app.get_webview_window("roi") {
+        let _ = w.close();
+    }
+
+    tauri::WebviewWindowBuilder::new(&app, "roi", tauri::WebviewUrl::App("roi.html".into()))
+        .title("框選範圍")
+        .inner_size(1080.0, 780.0)
+        .min_inner_size(640.0, 480.0)
+        .always_on_top(true)
+        .focused(true)
+        .build()
+        .map(|_| ())
+        .map_err(|e| format!("開不了框選視窗：{e}"))
+}
+
+#[tauri::command]
+pub fn get_roi_context(state: State<'_, AppState>) -> Option<crate::RoiContext> {
+    state.roi_context.lock().clone()
+}
+
+#[tauri::command]
+pub fn apply_roi(
+    app: AppHandle,
+    roi: [f64; 4],
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    util::trace(&format!("[roi] apply_roi {roi:?}"));
+    let mut r = roi;
+    for v in r.iter_mut() {
+        *v = v.clamp(0.0, 1.0);
+    }
+    let (x0, x1) = (r[0].min(r[2]), r[0].max(r[2]));
+    let (y0, y1) = (r[1].min(r[3]), r[1].max(r[3]));
+    if x1 - x0 < 0.02 || y1 - y0 < 0.02 {
+        return Err("框太小了，再拉一次".into());
+    }
+    let rect = [x0, y0, x1, y1];
+
+    let snapshot = {
+        let mut cfg = state.config.lock();
+        cfg.roi = rect;
+        cfg.roi_enabled = true;
+        cfg.clone()
+    };
+    config::save(&snapshot).map_err(|e| format!("存 ROI 失敗：{e}"))?;
+
+    if let Some(w) = app.get_webview_window("roi") {
+        let _ = w.close();
+    }
+    *state.roi_context.lock() = None;
+    let _ = app.emit("roi-done", serde_json::json!({ "roi": rect }));
+    Ok(())
+}
+
+#[tauri::command]
+pub fn cancel_roi(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    if let Some(w) = app.get_webview_window("roi") {
+        let _ = w.close();
+    }
+    *state.roi_context.lock() = None;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn cancel_convert(state: State<'_, AppState>) -> Result<(), String> {
+    state.cancel.store(true, Ordering::SeqCst);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn start_convert(
+    app: AppHandle,
+    video_path: String,
+    config: AppConfig,
+) -> Result<(), String> {
+    let path = PathBuf::from(&video_path);
+    if !path.exists() {
+        return Err("找不到影片檔".into());
+    }
+    if !util::is_video(&path) {
+        return Err("不支援的檔案格式".into());
+    }
+
+    let state = app.state::<AppState>();
+    state.cancel.store(false, Ordering::SeqCst);
+    *state.current_video.lock() = Some(video_path.clone());
+
+    let cfg = config.clone();
+    let out_dir = util::resolve_output_dir(&path, &cfg);
+    *state.last_output_dir.lock() = Some(out_dir.to_string_lossy().to_string());
+
+    let cancel = state.cancel.clone();
+    std::thread::spawn(move || {
+        let result = run_convert(&app, &path, &cfg, &cancel, &out_dir);
+        let payload = match result {
+            Ok(pages) => {
+                if cfg.open_folder {
+                    let _ = util::open_folder(&out_dir);
+                }
+                serde_json::json!({
+                    "ok": true,
+                    "message": format!("完成 · 輸出 {} 張網格大圖", pages.len()),
+                    "count": pages.len(),
+                    "outputDir": out_dir.to_string_lossy().to_string(),
+                    "pages": pages
+                        .iter()
+                        .map(|p| p.to_string_lossy().to_string())
+                        .collect::<Vec<_>>(),
+                })
+            }
+            Err(e) => serde_json::json!({
+                "ok": false,
+                "message": e.to_string(),
+            }),
+        };
+        let _ = app.emit("convert-done", payload);
+    });
+
+    Ok(())
+}
+
+fn run_convert(
+    app: &AppHandle,
+    video: &std::path::Path,
+    cfg: &AppConfig,
+    cancel: &std::sync::atomic::AtomicBool,
+    out_dir: &std::path::Path,
+) -> anyhow::Result<Vec<PathBuf>> {
+    let progress = |percent: f64, message: &str| {
+        let _ = app.emit(
+            "convert-progress",
+            serde_json::json!({ "percent": percent, "message": message }),
+        );
+    };
+
+    progress(2.0, "準備解碼引擎...");
+    let exe = ffmpeg::ensure()?;
+
+    progress(5.0, "讀取影片資訊...");
+    let meta = decode::probe(&exe, video)?;
+
+    progress(
+        8.0,
+        &format!(
+            "解碼抽幀中 · {}x{} · {:.1}s",
+            meta.width, meta.height, meta.duration
+        ),
+    );
+
+    let frames = decode::extract(&exe, video, &meta, cfg, cancel, |p| {
+        let percent = 8.0 + p * 72.0;
+        progress(percent, "解碼抽幀中...");
+    })?;
+
+    if frames.is_empty() {
+        anyhow::bail!("沒有抽到任何畫格，換個抽幀頻率或關掉靜止畫面過濾試試");
+    }
+
+    progress(82.0, "拼貼網格大圖...");
+    std::fs::create_dir_all(out_dir)?;
+
+    let (cols, rows) = cfg.grid_spec();
+    let per_page = (cols * rows) as usize;
+    let stem = util::video_stem(video);
+    let total_pages = frames.len().div_ceil(per_page);
+
+    let mut written = Vec::new();
+    for (i, chunk) in frames.chunks(per_page).enumerate() {
+        if cancel.load(Ordering::SeqCst) {
+            anyhow::bail!("已取消");
+        }
+        let page = compose::compose_page(chunk, cols, rows);
+        let path = out_dir.join(compose::page_filename(&stem, i + 1));
+        compose::save_jpeg(&page, &path)?;
+        written.push(path);
+
+        let percent = 82.0 + ((i + 1) as f64 / total_pages as f64) * 16.0;
+        progress(percent, &format!("輸出 JPEG {}/{}...", i + 1, total_pages));
+    }
+
+    progress(100.0, "完成");
+    Ok(written)
+}
+
+// ── 螢幕錄影 ──────────────────────────────────────────────
+
+fn recording_dir(cfg: &AppConfig) -> PathBuf {
+    match cfg.output_dir.as_deref() {
+        Some(d) if !d.trim().is_empty() => PathBuf::from(d),
+        _ => dirs::video_dir().unwrap_or_else(|| PathBuf::from(".")),
+    }
+}
+
+fn close_recbar(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window("recbar") {
+        let _ = w.close();
+    }
+}
+
+pub(crate) fn show_recbar(app: &AppHandle) -> Result<(), String> {
+    util::trace("[recbar] step1 close");
+    close_recbar(app);
+
+    util::trace("[recbar] step2 size");
+    let (sw, _sh) = recorder::display_size();
+
+    util::trace("[recbar] step3 scale");
+    let scale = app
+        .get_webview_window("main")
+        .and_then(|w| w.scale_factor().ok())
+        .unwrap_or(1.0);
+
+    let bar_w = 300.0;
+    let logical_w = sw as f64 / scale;
+    let x = (logical_w - bar_w - 18.0).max(0.0);
+
+    util::trace("[recbar] step4 build");
+    let built = tauri::WebviewWindowBuilder::new(
+        app,
+        "recbar",
+        tauri::WebviewUrl::App("recbar.html".into()),
+    )
+    .title("錄影中")
+    .inner_size(bar_w, 58.0)
+    .position(x, 18.0)
+    .decorations(false)
+    .always_on_top(true)
+    .skip_taskbar(true)
+    .resizable(false)
+    .shadow(true)
+    .focused(false)
+    .background_color(tauri::window::Color(26, 26, 29, 255))
+    .visible(false)
+    .build();
+
+    match built {
+        Ok(win) => {
+            // 等 WebView 把內容畫好再露臉，避免先看到一塊底色
+            std::thread::sleep(std::time::Duration::from_millis(350));
+            let _ = win.show();
+            util::trace("[recbar] built + shown");
+            Ok(())
+        }
+        Err(e) => {
+            util::trace(&format!("[recbar] build err {e}"));
+            Err(format!("開不了錄影控制條：{e}"))
+        }
+    }
+}
+
+#[tauri::command]
+pub fn start_recording(app: AppHandle, area: bool, config: AppConfig) -> Result<(), String> {
+    util::trace(&format!(
+        "[rec] start_recording area={area} fmt={}",
+        config.rec_format
+    ));
+    let state = app.state::<AppState>();
+    if state.recorder.lock().is_some() {
+        return Err("已經在錄影了".into());
+    }
+    if state.starting.swap(true, Ordering::SeqCst) {
+        return Err("正在啟動錄影...".into());
+    }
+
+    if config.rec_format == "webm" {
+        log::info!("webm 會在停止後重編碼，較耗時");
+    }
+
+    // 視窗建立與 WinRT 擷取都不能在 IPC 執行緒做（會 deadlock），一律丟到一般執行緒
+    let handle = app.clone();
+    std::thread::spawn(move || {
+        let flow = if area {
+            start_area_flow(&handle, &config)
+        } else {
+            start_full_flow(&handle, &config)
+        };
+
+        if let Err(e) = flow {
+            util::trace(&format!("[rec] start failed: {e}"));
+            close_recbar(&handle);
+            if let Some(w) = handle.get_webview_window("region") {
+                let _ = w.close();
+            }
+            if let Some(w) = handle.get_webview_window("main") {
+                let _ = w.unminimize();
+            }
+            let _ = handle.emit(
+                "recording-state",
+                serde_json::json!({ "recording": false, "message": e }),
+            );
+        }
+
+        handle
+            .state::<AppState>()
+            .starting
+            .store(false, Ordering::SeqCst);
+    });
+
+    Ok(())
+}
+
+/// 全螢幕：WGC 擷取 + MF 硬體編碼
+fn start_full_flow(app: &AppHandle, config: &AppConfig) -> Result<(), String> {
+    let size = recorder::target_size(&config.rec_resolution).map_err(|e| e.to_string())?;
+    let dir = recording_dir(config);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("建立錄影資料夾失敗：{e}"))?;
+
+    let stamp = chrono::Local::now().format("%Y%m%d_%H%M%S").to_string();
+    let raw = dir.join(recorder::recording_filename(&stamp, "mp4"));
+
+    show_recbar(app)?;
+    util::trace("[full] recbar ok, starting wgc");
+
+    let started = recorder::start(raw.clone(), config.rec_fps, size).map_err(|e| e.to_string())?;
+    util::trace("[full] wgc started");
+
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.minimize();
+    }
+
+    *app.state::<AppState>().recorder.lock() = Some(crate::RecordingSession {
+        rec: crate::ActiveRec::Full(started),
+        raw_path: raw,
+        format: config.rec_format.clone(),
+        started_at: std::time::Instant::now(),
+        is_area: false,
+    });
+
+    let _ = app.emit(
+        "recording-state",
+        serde_json::json!({
+            "recording": true,
+            "size": [size.0, size.1],
+            "fps": config.rec_fps,
+            "message": format!("錄影中 · {}x{} · {}fps · 熱鍵停止", size.0, size.1, config.rec_fps),
+        }),
+    );
+    Ok(())
+}
+
+/// 區域：先開遮罩等使用者拉框
+fn start_area_flow(app: &AppHandle, config: &AppConfig) -> Result<(), String> {
+    let _ = config;
+    show_region_overlay(app)?;
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.minimize();
+    }
+    let _ = app.emit(
+        "recording-state",
+        serde_json::json!({ "recording": false, "message": "拖曳框選要錄製的區域（Esc 取消）" }),
+    );
+    Ok(())
+}
+
+pub(crate) fn show_region_overlay(app: &AppHandle) -> Result<(), String> {
+    if let Some(w) = app.get_webview_window("region") {
+        let _ = w.close();
+    }
+    let (sw, sh) = recorder::display_size();
+    let scale = app
+        .get_webview_window("main")
+        .and_then(|w| w.scale_factor().ok())
+        .unwrap_or(1.0);
+    util::trace(&format!(
+        "[region] screen={sw}x{sh} scale={scale} -> logical {}x{}",
+        sw as f64 / scale,
+        sh as f64 / scale
+    ));
+
+    match tauri::WebviewWindowBuilder::new(
+        app,
+        "region",
+        tauri::WebviewUrl::App("region.html".into()),
+    )
+    .title("框選錄影區域")
+    .inner_size(sw as f64 / scale, sh as f64 / scale)
+    .position(0.0, 0.0)
+    .decorations(false)
+    .transparent(true)
+    .always_on_top(true)
+    .skip_taskbar(true)
+    .resizable(false)
+    .shadow(false)
+    .focused(true)
+    .build()
+    {
+        Ok(_) => {
+            util::trace("[region] overlay built ok");
+            Ok(())
+        }
+        Err(e) => {
+            util::trace(&format!("[region] build err: {e}"));
+            Err(format!("開不了框選遮罩：{e}"))
+        }
+    }
+}
+
+/// 遮罩拉完框 → 真的開始錄那個範圍
+#[tauri::command]
+pub fn apply_region(app: AppHandle, rect: serde_json::Value) -> Result<(), String> {
+    util::trace(&format!("[region] apply_region rect={rect}"));
+    let get = |k: &str| rect.get(k).and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+    let (x, y, w, h) = (get("x"), get("y"), get("w"), get("h"));
+    let region = ffmpeg_rec::Region::normalize(x, y, w, h)
+        .ok_or_else(|| "選取範圍太小（至少 32x32）".to_string())?;
+
+    // 一樣不能在 IPC 執行緒做（視窗 + ffmpeg 啟動）
+    let handle = app.clone();
+    std::thread::spawn(move || {
+        if let Some(win) = handle.get_webview_window("region") {
+            let _ = win.close();
+        }
+        // 等遮罩真的消失，免得被錄進去
+        std::thread::sleep(std::time::Duration::from_millis(200));
+
+        if let Err(e) = start_area_recording(handle.clone(), region) {
+            util::trace(&format!("[area] failed: {e}"));
+            close_recbar(&handle);
+            if let Some(w) = handle.get_webview_window("main") {
+                let _ = w.unminimize();
+            }
+            let _ = handle.emit(
+                "recording-state",
+                serde_json::json!({ "recording": false, "message": e }),
+            );
+        }
+    });
+
+    Ok(())
+}
+
+fn start_area_recording(app: AppHandle, region: ffmpeg_rec::Region) -> Result<(), String> {
+    util::trace(&format!(
+        "[area] start region={}x{} at {},{}",
+        region.w, region.h, region.x, region.y
+    ));
+    let state = app.state::<AppState>();
+    if state.recorder.lock().is_some() {
+        return Err("已經在錄影了".into());
+    }
+    let config = state.config.lock().clone();
+
+    let dir = recording_dir(&config);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("建立錄影資料夾失敗：{e}"))?;
+    let stamp = chrono::Local::now().format("%Y%m%d_%H%M%S").to_string();
+    let raw = dir.join(recorder::recording_filename(&stamp, "mp4"));
+
+    // 先讓控制條出現，失敗就不啟動 ffmpeg（避免留孤兒行程與 0KB 檔案）
+    if let Err(e) = show_recbar(&app) {
+        util::trace(&format!("[area] recbar failed: {e}"));
+        return Err(e);
+    }
+    util::trace("[area] recbar ok, launching ffmpeg");
+
+    let ffmpeg = ffmpeg::ensure().map_err(|e| e.to_string())?;
+    let scale_to = match config.rec_resolution.as_str() {
+        "1080" => Some(1080),
+        "720" => Some(720),
+        _ => None,
+    };
+
+    let rec = match ffmpeg_rec::FfmpegRecorder::start(
+        &ffmpeg,
+        region,
+        config.rec_fps,
+        scale_to,
+        &raw,
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            util::trace(&format!("[area] ffmpeg failed: {e}"));
+            close_recbar(&app);
+            return Err(e.to_string());
+        }
+    };
+    util::trace(&format!("[area] ffmpeg started nvenc={}", rec.nvenc));
+
+    *state.recorder.lock() = Some(crate::RecordingSession {
+        rec: crate::ActiveRec::Area(rec),
+        raw_path: raw,
+        format: config.rec_format.clone(),
+        started_at: std::time::Instant::now(),
+        is_area: true,
+    });
+
+    let _ = app.emit(
+        "recording-state",
+        serde_json::json!({
+            "recording": true,
+            "area": [region.x, region.y, region.w, region.h],
+            "fps": config.rec_fps,
+            "message": format!("錄影中（區域 {}x{}）· 熱鍵停止", region.w, region.h),
+        }),
+    );
+    Ok(())
+}
+
+#[tauri::command]
+pub fn cancel_region(app: AppHandle) -> Result<(), String> {
+    let handle = app.clone();
+    std::thread::spawn(move || {
+        if let Some(w) = handle.get_webview_window("region") {
+            let _ = w.close();
+        }
+        if let Some(w) = handle.get_webview_window("main") {
+            let _ = w.unminimize();
+        }
+        let _ = handle.emit(
+            "recording-state",
+            serde_json::json!({ "recording": false, "message": "已取消" }),
+        );
+    });
+    Ok(())
+}
+
+#[tauri::command]
+pub fn stop_recording(app: AppHandle) -> Result<(), String> {
+    util::trace("[rec] stop_recording called");
+    let state = app.state::<AppState>();
+    let session = state.recorder.lock().take();
+    close_recbar(&app);
+
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.unminimize();
+        let _ = w.set_focus();
+    }
+
+    let Some(session) = session else {
+        return Ok(());
+    };
+
+    let _ = app.emit(
+        "recording-state",
+        serde_json::json!({ "recording": false, "message": "錄影收尾中..." }),
+    );
+
+    let handle = app.clone();
+    std::thread::spawn(move || {
+        let payload = match finish_recording(session) {
+            Ok(path) => serde_json::json!({
+                "ok": true,
+                "videoPath": path.to_string_lossy(),
+                "message": format!("錄影完成：{}", path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default()),
+            }),
+            Err(e) => serde_json::json!({ "ok": false, "message": e.to_string() }),
+        };
+        let _ = handle.emit("recording-done", payload);
+    });
+
+    Ok(())
+}
+
+fn finish_recording(session: crate::RecordingSession) -> anyhow::Result<PathBuf> {
+    let crate::RecordingSession {
+        rec,
+        raw_path,
+        format,
+        ..
+    } = session;
+
+    match rec {
+        crate::ActiveRec::Full(r) => recorder::stop(r)?,
+        crate::ActiveRec::Area(r) => r.stop()?,
+    }
+
+    let final_path = match format.as_str() {
+        "mkv" => {
+            let out = raw_path.with_extension("mkv");
+            run_ffmpeg(&raw_path, &out, &["-c", "copy"])?;
+            let _ = std::fs::remove_file(&raw_path);
+            out
+        }
+        "webm" => {
+            let out = raw_path.with_extension("webm");
+            run_ffmpeg(
+                &raw_path,
+                &out,
+                &[
+                    "-c:v",
+                    "libvpx-vp9",
+                    "-b:v",
+                    "0",
+                    "-crf",
+                    "32",
+                    "-row-mt",
+                    "1",
+                    "-cpu-used",
+                    "4",
+                ],
+            )?;
+            let _ = std::fs::remove_file(&raw_path);
+            out
+        }
+        _ => raw_path.clone(),
+    };
+
+    Ok(final_path)
+}
+
+fn run_ffmpeg(input: &std::path::Path, output: &std::path::Path, args: &[&str]) -> anyhow::Result<()> {
+    let exe = ffmpeg::ensure()?;
+    let mut cmd = std::process::Command::new(exe);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let status = cmd
+        .args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
+        .arg(input)
+        .args(args)
+        .arg(output)
+        .status()
+        .with_context(|| "呼叫 ffmpeg 失敗")?;
+    if !status.success() {
+        anyhow::bail!("ffmpeg 轉檔失敗（{status}）");
+    }
+    Ok(())
+}

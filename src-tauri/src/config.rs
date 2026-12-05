@@ -1,0 +1,266 @@
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+/// 全域熱鍵定義（停止錄影用）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct HotkeyDef {
+    /// 主鍵，例如 `F9` / `PrintScreen` / `KeyR`（keyboard-types 的 `Code` 名稱）
+    pub code: String,
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+}
+
+impl Default for HotkeyDef {
+    fn default() -> Self {
+        Self {
+            code: "F9".into(),
+            ctrl: false,
+            alt: false,
+            shift: false,
+        }
+    }
+}
+
+impl HotkeyDef {
+    /// 給 UI 顯示用，例如 `Ctrl+Shift+F9`
+    pub fn label(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if self.ctrl {
+            parts.push("Ctrl".into());
+        }
+        if self.alt {
+            parts.push("Alt".into());
+        }
+        if self.shift {
+            parts.push("Shift".into());
+        }
+        parts.push(pretty_code(&self.code));
+        parts.join("+")
+    }
+}
+
+fn pretty_code(code: &str) -> String {
+    if let Some(rest) = code.strip_prefix("Key") {
+        rest.to_string()
+    } else if let Some(rest) = code.strip_prefix("Digit") {
+        rest.to_string()
+    } else if let Some(rest) = code.strip_prefix("Numpad") {
+        format!("Num{rest}")
+    } else {
+        code.to_string()
+    }
+}
+
+/// 全部參數都會永久寫入 `%APPDATA%\AgentGrid\config.json`。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AppConfig {
+    // ── 錄影 ──
+    /// 30 / 60 / 15
+    pub rec_fps: u32,
+    /// "native" | "1080" | "720"
+    pub rec_resolution: String,
+    /// "mp4" | "mkv" | "webm"
+    pub rec_format: String,
+    /// 全域停止熱鍵（預設 F9）
+    pub hotkey: HotkeyDef,
+
+    // ── 抽幀 / 排版 ──
+    /// 1 / 2 / 3 / 4 / 5 / 8
+    pub fps: u32,
+    /// "3x3" | "3x4" | "4x4" | "4x5"
+    pub grid: String,
+    pub smart_filter: bool,
+    /// 百分比：0.05 / 0.1 / 0.5 / 1.5（單像素灰階色差 > 8 的像素佔比）
+    pub sensitivity: f64,
+
+    // ── 自動化 ──
+    pub auto_convert: bool,
+    pub open_folder: bool,
+
+    // ── 局部裁切（0.0 ~ 1.0 的相對座標）──
+    pub roi_enabled: bool,
+    pub roi: [f64; 4],
+
+    // ── 輸出 ──
+    pub output_dir: Option<String>,
+    /// 上次選檔的資料夾（對話框起點）
+    pub last_dir: Option<String>,
+
+    // ── 視窗 ──
+    /// 上次視窗左上角（物理像素）
+    pub window_pos: Option<[i32; 2]>,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            rec_fps: 30,
+            rec_resolution: "native".into(),
+            rec_format: "mp4".into(),
+            hotkey: HotkeyDef::default(),
+
+            fps: 1,
+            grid: "3x4".into(),
+            smart_filter: true,
+            sensitivity: 0.1,
+
+            auto_convert: true,
+            open_folder: true,
+
+            roi_enabled: false,
+            roi: [0.0, 0.0, 1.0, 1.0],
+
+            output_dir: None,
+            last_dir: None,
+
+            window_pos: None,
+        }
+    }
+}
+
+impl AppConfig {
+    /// 正規化：夾在合法範圍內，避免手改 JSON 造成 panic。
+    pub fn sanitize(&mut self) {
+        if self.fps == 0 || self.fps > 60 {
+            self.fps = 1;
+        }
+        if !matches!(self.grid.as_str(), "3x3" | "3x4" | "4x4" | "4x5") {
+            self.grid = "3x4".into();
+        }
+        if !matches!(self.rec_fps, 15 | 30 | 60) {
+            self.rec_fps = 30;
+        }
+        if !matches!(self.rec_resolution.as_str(), "native" | "1080" | "720") {
+            self.rec_resolution = "native".into();
+        }
+        if !matches!(self.rec_format.as_str(), "mp4" | "mkv" | "webm") {
+            self.rec_format = "mp4".into();
+        }
+        if !(self.sensitivity > 0.0 && self.sensitivity <= 100.0) {
+            self.sensitivity = 0.1;
+        }
+        if self.hotkey.code.trim().is_empty() {
+            self.hotkey = HotkeyDef::default();
+        }
+
+        let [x0, y0, x1, y1] = self.roi;
+        let clamp01 = |v: f64| v.clamp(0.0, 1.0);
+        let (x0, x1) = (clamp01(x0), clamp01(x1));
+        let (y0, y1) = (clamp01(y0), clamp01(y1));
+        self.roi = [x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)];
+
+        if let Some([x, y]) = self.window_pos {
+            // 明顯離譜的座標直接丟掉，避免視窗跑到外太空
+            if !(-20000..20000).contains(&x) || !(-20000..20000).contains(&y) {
+                self.window_pos = None;
+            }
+        }
+    }
+
+    /// 還原預設參數，但保留視窗位置（不然視窗會突然跳走）。
+    pub fn reset_keep_position(&mut self) {
+        let pos = self.window_pos;
+        *self = AppConfig::default();
+        self.window_pos = pos;
+    }
+
+    pub fn grid_spec(&self) -> (u32, u32) {
+        match self.grid.as_str() {
+            "3x3" => (3, 3),
+            "3x4" => (3, 4),
+            "4x4" => (4, 4),
+            "4x5" => (4, 5),
+            _ => (3, 4),
+        }
+    }
+}
+
+/// 設定檔位置：`%APPDATA%\AgentGrid\config.json`
+pub fn config_path() -> PathBuf {
+    if let Some(dir) = dirs::config_dir() {
+        dir.join("AgentGrid").join("config.json")
+    } else {
+        PathBuf::from("config.json")
+    }
+}
+
+pub fn load() -> AppConfig {
+    let path = config_path();
+    let existed = path.exists();
+    let mut cfg = if let Ok(text) = std::fs::read_to_string(&path) {
+        serde_json::from_str::<AppConfig>(&text).unwrap_or_default()
+    } else {
+        AppConfig::default()
+    };
+    cfg.sanitize();
+    if !existed {
+        let _ = save(&cfg);
+    }
+    cfg
+}
+
+pub fn save(cfg: &AppConfig) -> anyhow::Result<()> {
+    let path = config_path();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let text = serde_json::to_string_pretty(cfg)?;
+    // 先寫 tmp 再 rename，避免斷電留下半個 JSON。
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, text)?;
+    std::fs::rename(&tmp, &path)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hotkey_label_is_readable() {
+        let h = HotkeyDef {
+            code: "F9".into(),
+            ctrl: true,
+            alt: false,
+            shift: true,
+        };
+        assert_eq!(h.label(), "Ctrl+Shift+F9");
+
+        let k = HotkeyDef {
+            code: "KeyR".into(),
+            ctrl: false,
+            alt: true,
+            shift: false,
+        };
+        assert_eq!(k.label(), "Alt+R");
+    }
+
+    #[test]
+    fn reset_keeps_window_position() {
+        let mut cfg = AppConfig {
+            fps: 5,
+            output_dir: Some("D:\\out".into()),
+            window_pos: Some([100, 200]),
+            ..AppConfig::default()
+        };
+        cfg.reset_keep_position();
+        assert_eq!(cfg.fps, 1);
+        assert!(cfg.output_dir.is_none());
+        assert_eq!(cfg.window_pos, Some([100, 200]));
+        assert_eq!(cfg.hotkey, HotkeyDef::default());
+    }
+
+    #[test]
+    fn sanitize_drops_insane_window_pos() {
+        let mut cfg = AppConfig {
+            window_pos: Some([999_999, -999_999]),
+            ..AppConfig::default()
+        };
+        cfg.sanitize();
+        assert!(cfg.window_pos.is_none());
+    }
+}

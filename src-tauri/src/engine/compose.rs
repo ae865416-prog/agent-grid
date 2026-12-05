@@ -1,0 +1,286 @@
+//! COM / 網格拼圖演算法
+//!
+//! 規則（實戰驗證版）：
+//! 1. 過濾後保留的每一幀依序由左到右、由上到下填入，最後一排留深色空白。
+//! 2. 單格寬度：3 欄 = 500px，4 欄 = 380px（把總寬鎖在 1500~1600px 甜蜜點）。
+//! 3. 每格之間 16px 深色邊距（#1C1C1E），左上角紅底白字標籤（#DC2626）。
+//! 4. 超過單頁格數自動分頁輸出 `{stem}_grid_01.jpg`（JPEG 品質 85）。
+
+use image::{imageops, imageops::FilterType, Rgb, RgbImage};
+
+use crate::engine::font::{draw_text, text_width};
+
+/// 格與格之間、以及外框的深色邊距。
+pub const GAP: u32 = 16;
+/// 深色底圖 #1C1C1E
+pub const BG: Rgb<u8> = Rgb([0x1C, 0x1C, 0x1E]);
+/// 標籤實心紅 #DC2626
+pub const LABEL_BG: Rgb<u8> = Rgb([0xDC, 0x26, 0x26]);
+/// 標籤白字
+pub const LABEL_FG: Rgb<u8> = Rgb([0xFF, 0xFF, 0xFF]);
+/// JPEG 品質
+pub const JPEG_QUALITY: u8 = 85;
+
+/// 單像素灰階色差門檻
+pub const GRAY_DIFF_THRESHOLD: u8 = 8;
+
+/// 一個要貼上網格的畫格。
+#[derive(Clone)]
+pub struct PlacedFrame {
+    /// 已做 ROI 裁切的原始解析度圖片
+    pub image: RgbImage,
+    /// 原始影片時間戳（秒）
+    pub time: f64,
+    /// 全域編號（1 起算，跨頁連續）
+    pub index: usize,
+}
+
+/// 3 欄 → 500px；4 欄 → 380px
+pub fn cell_width(cols: u32) -> u32 {
+    if cols >= 4 {
+        380
+    } else {
+        500
+    }
+}
+
+/// 依原圖等比例算出單格高度。
+pub fn cell_height(cell_w: u32, src_w: u32, src_h: u32) -> u32 {
+    if src_w == 0 {
+        return cell_w;
+    }
+    ((cell_w as u64 * src_h as u64) / src_w as u64).max(1) as u32
+}
+
+/// 整頁畫布尺寸（含外框邊距）。
+pub fn page_size(cols: u32, rows: u32, cell_w: u32, cell_h: u32) -> (u32, u32) {
+    (
+        cols * cell_w + (cols + 1) * GAP,
+        rows * cell_h + (rows + 1) * GAP,
+    )
+}
+
+/// 相鄰兩張的灰階色差 > 8 的像素佔比（百分比 0~100）。
+pub fn gray_diff_percent(a: &RgbImage, b: &RgbImage) -> f64 {
+    if a.dimensions() != b.dimensions() {
+        return 100.0;
+    }
+    let mut changed: u64 = 0;
+    let mut total: u64 = 0;
+    for (pa, pb) in a.pixels().zip(b.pixels()) {
+        let ga = luma(pa);
+        let gb = luma(pb);
+        if ga.abs_diff(gb) > GRAY_DIFF_THRESHOLD as u32 {
+            changed += 1;
+        }
+        total += 1;
+    }
+    if total == 0 {
+        0.0
+    } else {
+        changed as f64 * 100.0 / total as f64
+    }
+}
+
+#[inline]
+fn luma(p: &Rgb<u8>) -> u32 {
+    (p[0] as u32 * 299 + p[1] as u32 * 587 + p[2] as u32 * 114) / 1000
+}
+
+/// 這張要不要保留（跟上一張保留的比）。
+pub fn should_keep(prev: &RgbImage, cur: &RgbImage, sensitivity_percent: f64) -> bool {
+    gray_diff_percent(prev, cur) > sensitivity_percent
+}
+
+/// 依 ROI（0.0~1.0 相對座標）裁切，至少 2x2。
+pub fn crop_roi(img: &RgbImage, roi: [f64; 4]) -> RgbImage {
+    let (w, h) = img.dimensions();
+    if w == 0 || h == 0 {
+        return img.clone();
+    }
+    let [x0, y0, x1, y1] = roi;
+    let px0 = ((x0.clamp(0.0, 1.0)) * w as f64).round() as u32;
+    let py0 = ((y0.clamp(0.0, 1.0)) * h as f64).round() as u32;
+    let mut px1 = ((x1.clamp(0.0, 1.0)) * w as f64).round() as u32;
+    let mut py1 = ((y1.clamp(0.0, 1.0)) * h as f64).round() as u32;
+
+    px1 = px1.min(w);
+    py1 = py1.min(h);
+    if px1 <= px0 + 1 || py1 <= py0 + 1 {
+        return img.clone();
+    }
+    imageops::crop_imm(img, px0, py0, px1 - px0, py1 - py0).to_image()
+}
+
+/// 把一頁畫格畫成網格大圖。`start_index` 是這頁第一格的全域編號。
+pub fn compose_page(frames: &[PlacedFrame], cols: u32, rows: u32) -> RgbImage {
+    let (src_w, src_h) = frames
+        .first()
+        .map(|f| f.image.dimensions())
+        .unwrap_or((1, 1));
+    let cell_w = cell_width(cols);
+    let cell_h = cell_height(cell_w, src_w, src_h);
+    let (pw, ph) = page_size(cols, rows, cell_w, cell_h);
+
+    let mut canvas = RgbImage::from_pixel(pw, ph, BG);
+
+    for (i, frame) in frames.iter().take((cols * rows) as usize).enumerate() {
+        let r = (i as u32) / cols;
+        let c = (i as u32) % cols;
+        let x = GAP + c * (cell_w + GAP);
+        let y = GAP + r * (cell_h + GAP);
+
+        let scaled = if frame.image.width() == cell_w && frame.image.height() == cell_h {
+            frame.image.clone()
+        } else {
+            imageops::resize(&frame.image, cell_w, cell_h, FilterType::Lanczos3)
+        };
+        imageops::overlay(&mut canvas, &scaled, x as i64, y as i64);
+
+        let label = format!("#{} ({:.1}s)", frame.index, frame.time);
+        draw_tag(&mut canvas, x + 8, y + 8, &label);
+    }
+
+    canvas
+}
+
+/// 紅底白字標籤。
+fn draw_tag(canvas: &mut RgbImage, x: u32, y: u32, text: &str) {
+    let scale: u32 = 2;
+    let pad_x: u32 = 8;
+    let pad_y: u32 = 5;
+    let tw = text_width(text, scale);
+    let th = 7 * scale;
+
+    let w = tw + pad_x * 2;
+    let h = th + pad_y * 2;
+
+    let (cw, ch) = canvas.dimensions();
+    if x + w > cw || y + h > ch {
+        return;
+    }
+
+    for yy in y..y + h {
+        for xx in x..x + w {
+            canvas.put_pixel(xx, yy, LABEL_BG);
+        }
+    }
+    draw_text(canvas, x + pad_x, y + pad_y, text, scale, LABEL_FG);
+}
+
+/// 輸出檔名：`{stem}_grid_01.jpg`
+pub fn page_filename(stem: &str, page: usize) -> String {
+    format!("{stem}_grid_{:02}.jpg", page)
+}
+
+/// 以 JPEG 品質 85 存檔。
+pub fn save_jpeg(img: &RgbImage, path: &std::path::Path) -> anyhow::Result<()> {
+    use std::io::BufWriter;
+    let file = std::fs::File::create(path)?;
+    let mut w = BufWriter::new(file);
+    let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut w, JPEG_QUALITY);
+    enc.encode_image(img)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn solid(w: u32, h: u32, c: [u8; 3]) -> RgbImage {
+        RgbImage::from_pixel(w, h, Rgb(c))
+    }
+
+    #[test]
+    fn widths_hit_the_sweet_spot() {
+        assert_eq!(cell_width(3), 500);
+        assert_eq!(cell_width(4), 380);
+        // 3x3 / 3x4 → 3*500 + 4*16 = 1564
+        assert_eq!(page_size(3, 4, 500, 300).0, 1564);
+        // 4x4 / 4x5 → 4*380 + 5*16 = 1600
+        assert_eq!(page_size(4, 5, 380, 214).0, 1600);
+    }
+
+    #[test]
+    fn identical_frames_are_filtered() {
+        let a = solid(64, 64, [10, 10, 10]);
+        let b = solid(64, 64, [10, 10, 10]);
+        assert_eq!(gray_diff_percent(&a, &b), 0.0);
+        assert!(!should_keep(&a, &b, 0.05));
+    }
+
+    #[test]
+    fn tiny_change_is_kept_at_high_sensitivity() {
+        // 64x64 = 4096 px；改 3 px → 0.073% > 0.05% 但 < 0.1%
+        let mut b = solid(64, 64, [10, 10, 10]);
+        for x in 0..3 {
+            b.put_pixel(x, 0, Rgb([255, 255, 255]));
+        }
+        let a = solid(64, 64, [10, 10, 10]);
+        let pct = gray_diff_percent(&a, &b);
+        assert!(pct > 0.05 && pct < 0.1, "pct={pct}");
+        assert!(should_keep(&a, &b, 0.05));
+        assert!(!should_keep(&a, &b, 0.1));
+    }
+
+    #[test]
+    fn crop_roi_uses_relative_coords() {
+        let img = solid(200, 100, [1, 2, 3]);
+        let out = crop_roi(&img, [0.25, 0.5, 0.75, 1.0]);
+        assert_eq!(out.dimensions(), (100, 50));
+    }
+
+    #[test]
+    fn last_row_stays_dark() {
+        let frames: Vec<PlacedFrame> = (0..3)
+            .map(|i| PlacedFrame {
+                image: solid(100, 50, [200, 200, 200]),
+                time: i as f64,
+                index: i + 1,
+            })
+            .collect();
+        let page = compose_page(&frames, 3, 3);
+        // 3x3 只有 3 格，第二排以後應該是 #1C1C1E
+        let (w, _h) = page.dimensions();
+        let ch = cell_height(cell_width(3), 100, 50);
+        let y = GAP + ch + GAP + 5; // 第二排內部
+        assert_eq!(page.get_pixel(w / 2, y), &BG);
+    }
+
+    #[test]
+    fn page_filename_is_padded() {
+        assert_eq!(page_filename("螢幕錄影", 1), "螢幕錄影_grid_01.jpg");
+        assert_eq!(page_filename("a", 12), "a_grid_12.jpg");
+    }
+
+    /// 用專案內的截圖當素材，實際產一張 3x4 網格圖，肉眼檢查排版/標籤。
+    /// `cargo test --lib render_sample_grid -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn render_sample_grid() {
+        let src = image::open("../Screenshot_20261205_162558_378.png")
+            .expect("找不到測試素材")
+            .to_rgb8();
+        let (sw, sh) = (src.width(), src.height());
+        // 裁成 16:9
+        let crop_h = (sw * 9 / 16).min(sh);
+        let base = imageops::crop_imm(&src, 0, 0, sw, crop_h).to_image();
+
+        let frames: Vec<PlacedFrame> = (0..12)
+            .map(|i| {
+                let mut f = base.clone();
+                imageops::brighten(&mut f, i as i32 * 3 - 15);
+                PlacedFrame {
+                    image: f,
+                    time: i as f64 * 0.37,
+                    index: i + 1,
+                }
+            })
+            .collect();
+
+        let page = compose_page(&frames, 3, 4);
+        std::fs::create_dir_all("../artifacts").ok();
+        page.save("../artifacts/sample_grid_3x4.jpg").expect("存檔失敗");
+        assert_eq!(page.width(), 1564);
+    }
+}

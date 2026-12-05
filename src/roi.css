@@ -1,0 +1,107 @@
+:root {
+  --bg: #151517;
+  --panel: #1e1e22;
+  --line: #2f2f35;
+  --txt: #ececef;
+  --dim: #9d9da6;
+  --accent: #f2485b;
+}
+
+* { box-sizing: border-box; margin: 0; padding: 0; }
+
+html, body {
+  height: 100%;
+  overflow: hidden;
+  background: var(--bg);
+  color: var(--txt);
+  font-family: "Segoe UI", "Microsoft JhengHei UI", "Noto Sans TC", system-ui, sans-serif;
+  font-size: 13.5px;
+  user-select: none;
+}
+
+.bar {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  height: 54px;
+  padding: 0 16px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--line);
+}
+.title { font-weight: 700; letter-spacing: 0.3px; }
+.coord {
+  color: var(--dim);
+  font-variant-numeric: tabular-nums;
+  font-size: 12.5px;
+}
+.spacer { flex: 1 1 auto; }
+
+.btn {
+  height: 32px;
+  padding: 0 16px;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--txt);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.btn.primary { background: var(--accent); color: #fff; }
+.btn.primary:hover { background: #ff5a6b; }
+.btn.dark { background: #34343a; border-color: #3d3d45; }
+.btn.dark:hover { background: #3d3d45; }
+.btn.ghost { background: transparent; border-color: #3d3d45; color: var(--dim); }
+.btn.ghost:hover { background: #2c2c32; color: var(--txt); }
+
+.stage {
+  position: relative;
+  height: calc(100% - 54px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 14px;
+  background: #101012;
+  cursor: crosshair;
+  overflow: hidden;
+}
+
+#frame {
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  pointer-events: none;
+  box-shadow: 0 0 0 1px #2f2f35;
+}
+
+/* 選取框：外面壓暗，框內透出原圖 */
+.sel {
+  position: absolute;
+  border: 2px solid var(--accent);
+  box-shadow: 0 0 0 9999px rgba(0, 0, 0, 0.55);
+  pointer-events: none;
+}
+
+.size {
+  position: absolute;
+  left: 0;
+  top: -26px;
+  padding: 3px 8px;
+  border-radius: 5px;
+  background: var(--accent);
+  color: #fff;
+  font-size: 11.5px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.empty {
+  position: absolute;
+  inset: 54px 0 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--dim);
+}

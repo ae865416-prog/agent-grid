@@ -1,0 +1,39 @@
+# ── Rust / Tauri 編譯產物 ──────────────────────────
+/src-tauri/target/
+/src-tauri/gen/schemas/
+
+# ── Node ───────────────────────────────────────────
+node_modules/
+.pnpm-store/
+
+# ── 內嵌用 ffmpeg（110MB，不進版控；換機器要重新放）──
+/src-tauri/binaries/*.exe
+
+# ── 打包 / 產出 ────────────────────────────────────
+/dist/
+/artifacts/
+*.log
+
+# ── 本機測試素材（影片、截圖，不進版控）──────────────
+*.mp4
+*.mov
+*.mkv
+*.avi
+*.webm
+/Screenshot_*.png
+/*_grid_*.jpg
+
+# ── 私人文件：交接檔、代理設定、環境檔 ───────────────
+/HANDOFF.md
+/AGENTS.md
+/CLAUDE.md
+.env
+.env.*
+*.pem
+*.key
+secrets.*
+token.*
+
+# ── 本地暫存 ───────────────────────────────────────
+.tmp/
+*.tmp

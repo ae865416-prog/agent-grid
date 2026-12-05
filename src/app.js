@@ -1,0 +1,527 @@
+/* 螢幕錄影 ➔ AI 網格大圖 — 前端控制層
+ * 純 HTML/CSS/JS，透過 window.__TAURI__ 與 Rust 後端溝通。
+ */
+(() => {
+  'use strict';
+
+  const T = window.__TAURI__;
+  const invoke = T?.core?.invoke?.bind(T.core);
+
+  const $ = (id) => document.getElementById(id);
+
+  const VIDEO_EXT = ['mp4', 'mov', 'mkv', 'avi', 'webm'];
+
+  const DEFAULTS = {
+    recFps: 30,
+    recResolution: 'native',
+    recFormat: 'mp4',
+    hotkey: { code: 'F9', ctrl: false, alt: false, shift: false },
+    fps: 1,
+    grid: '3x4',
+    smartFilter: true,
+    sensitivity: 0.1,
+    autoConvert: true,
+    openFolder: true,
+    roiEnabled: false,
+    roi: [0, 0, 1, 1],
+    outputDir: null,
+    lastDir: null,
+    windowPos: null,
+  };
+
+  let config = { ...DEFAULTS, hotkey: { ...DEFAULTS.hotkey } };
+  let currentVideo = null;
+  let busy = false;
+  let capturingHotkey = false;
+  let saveTimer = null;
+
+  // ── 狀態列 ────────────────────────────────────────────────
+  function setStatus(text, kind) {
+    const el = $('status');
+    el.textContent = text;
+    el.className = 'status' + (kind ? ' ' + kind : '');
+  }
+
+  // ── 設定 ↔ UI ─────────────────────────────────────────────
+  function applyConfigToUi() {
+    $('recFps').value = String(config.recFps);
+    $('recRes').value = config.recResolution;
+    $('recFormat').value = config.recFormat;
+
+    $('fps').value = String(config.fps);
+    $('grid').value = config.grid;
+    $('smartFilter').checked = !!config.smartFilter;
+    $('sensitivity').value = String(config.sensitivity);
+    $('sensitivity').disabled = !config.smartFilter;
+
+    $('autoConvert').checked = !!config.autoConvert;
+    $('openFolder').checked = !!config.openFolder;
+
+    $('roiEnabled').checked = !!config.roiEnabled;
+    $('btnPickRoi').disabled = !config.roiEnabled;
+    renderRoi(config.roi, config.roiEnabled);
+
+    renderSavePath();
+    renderHotkey();
+  }
+
+  function renderRoi(roi, enabled) {
+    const el = $('roiCoord');
+    const [x0, y0, x1, y1] = roi.map((v) => v * 100);
+    el.textContent = `x ${x0.toFixed(1)}%~${x1.toFixed(1)}%　y ${y0.toFixed(1)}%~${y1.toFixed(1)}%`;
+    el.classList.toggle('on', !!enabled);
+  }
+
+  function renderSavePath() {
+    const el = $('saveText');
+    if (config.outputDir) {
+      el.textContent = '指定目錄：' + config.outputDir;
+      el.classList.add('custom');
+      el.title = config.outputDir;
+    } else {
+      el.textContent = '自動存在原影片旁，並建立子資料夾';
+      el.classList.remove('custom');
+      el.title = '';
+    }
+  }
+
+  function readConfigFromUi() {
+    return {
+      recFps: Number($('recFps').value),
+      recResolution: $('recRes').value,
+      recFormat: $('recFormat').value,
+      hotkey: config.hotkey,
+      fps: Number($('fps').value),
+      grid: $('grid').value,
+      smartFilter: $('smartFilter').checked,
+      sensitivity: Number($('sensitivity').value),
+      autoConvert: $('autoConvert').checked,
+      openFolder: $('openFolder').checked,
+      roiEnabled: $('roiEnabled').checked,
+      roi: config.roi,
+      outputDir: config.outputDir,
+      lastDir: config.lastDir,
+      windowPos: config.windowPos,
+    };
+  }
+
+  // ── 熱鍵顯示 ──────────────────────────────────────────────
+  function prettyCode(code) {
+    if (!code) return 'F9';
+    if (code.startsWith('Key')) return code.slice(3);
+    if (code.startsWith('Digit')) return code.slice(5);
+    if (code.startsWith('Numpad')) return 'Num' + code.slice(6);
+    if (code.startsWith('Arrow')) return code.slice(5);
+    return code;
+  }
+
+  function hotkeyLabel(h) {
+    const parts = [];
+    if (h?.ctrl) parts.push('Ctrl');
+    if (h?.alt) parts.push('Alt');
+    if (h?.shift) parts.push('Shift');
+    parts.push(prettyCode(h?.code));
+    return parts.join('+');
+  }
+
+  function renderHotkey() {
+    if (capturingHotkey) return;
+    $('hotkeyBtn').textContent = hotkeyLabel(config.hotkey);
+  }
+
+  function stopCapture() {
+    capturingHotkey = false;
+    $('hotkeyBtn').classList.remove('capturing');
+    renderHotkey();
+  }
+
+  async function onHotkeyKeydown(e) {
+    if (!capturingHotkey) return;
+    e.preventDefault();
+    e.stopPropagation();
+
+    if (e.key === 'Escape') {
+      stopCapture();
+      return;
+    }
+    const code = e.code;
+    if (!code) return;
+    if (/^(Control|Shift|Alt|Meta)(Left|Right)$/.test(code)) return;
+
+    const def = { code, ctrl: !!e.ctrlKey, alt: !!e.altKey, shift: !!e.shiftKey };
+    try {
+      if (invoke) await invoke('set_hotkey', { hotkey: def });
+      config.hotkey = def;
+      stopCapture();
+      setStatus('停止熱鍵改成 ' + hotkeyLabel(def), 'ok');
+    } catch (err) {
+      stopCapture();
+      setStatus(String(err), 'err');
+    }
+  }
+
+  function startHotkeyCapture() {
+    capturingHotkey = true;
+    const btn = $('hotkeyBtn');
+    btn.classList.add('capturing');
+    btn.textContent = '按下鍵...';
+    setStatus('按下想用的停止熱鍵（Esc 取消）');
+  }
+
+  async function resetAll() {
+    if (!invoke) return;
+    if (!window.confirm('要把所有設定還原成預設嗎？（視窗位置會保留）')) return;
+    try {
+      const fresh = await invoke('reset_config');
+      config = { ...DEFAULTS, ...(fresh || {}), hotkey: { ...DEFAULTS.hotkey, ...(fresh?.hotkey || {}) } };
+      applyConfigToUi();
+      setStatus('已還原預設設定');
+    } catch (e) {
+      setStatus('還原失敗：' + e, 'err');
+    }
+  }
+
+  function scheduleSave() {
+    config = readConfigFromUi();
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(persist, 180);
+  }
+
+  async function persist() {
+    if (!invoke) return;
+    try {
+      await invoke('save_config', { config });
+    } catch (e) {
+      console.error('save_config failed', e);
+    }
+  }
+
+  // ── 影片選取 ──────────────────────────────────────────────
+  function basename(p) {
+    const parts = String(p).split(/[\\/]/);
+    return parts[parts.length - 1] || p;
+  }
+
+  function fmtBytes(n) {
+    if (!n && n !== 0) return '';
+    const u = ['B', 'KB', 'MB', 'GB'];
+    let i = 0;
+    let v = n;
+    while (v >= 1024 && i < u.length - 1) {
+      v /= 1024;
+      i++;
+    }
+    return `${v.toFixed(v >= 100 || i === 0 ? 0 : 1)} ${u[i]}`;
+  }
+
+  function onVideoPicked(path, meta) {
+    if (!path) return;
+    currentVideo = path;
+    const name = basename(path);
+    $('fiName').textContent = name;
+    $('fiMeta').textContent = meta || '';
+    $('fileinfo').hidden = false;
+    $('dropzone').classList.add('done');
+    $('dropzone').querySelector('.dz-main').textContent = '已載入：' + name;
+    $('dropzone').querySelector('.dz-hint').textContent = '點一下可重新選檔，或直接把新檔案拖進來';
+    $('btnConvert').disabled = false;
+    $('btnOpen').disabled = false;
+    setStatus('已載入 ' + name, 'ok');
+
+    if (config.autoConvert) {
+      startConvert();
+    }
+  }
+
+  async function pickVideo() {
+    if (!invoke) {
+      setStatus('此環境沒有 Tauri 後端（請用 pnpm tauri dev 啟動）', 'err');
+      return;
+    }
+    try {
+      const picked = await invoke('pick_video');
+      if (!picked) return;
+      onVideoPicked(picked.path, picked.meta);
+    } catch (e) {
+      setStatus('選檔失敗：' + e, 'err');
+    }
+  }
+
+  // ── 拖放 ──────────────────────────────────────────────────
+  function setDragState(on) {
+    $('dropzone').classList.toggle('dragover', on);
+  }
+
+  async function initDragDrop() {
+    const webview = T?.webview?.getCurrentWebview?.();
+    if (webview?.onDragDropEvent) {
+      await webview.onDragDropEvent(({ payload }) => {
+        if (!payload) return;
+        if (payload.type === 'over') {
+          setDragState(true);
+        } else if (payload.type === 'drop') {
+          setDragState(false);
+          const file = (payload.paths || []).find((p) =>
+            VIDEO_EXT.includes(String(p).split('.').pop().toLowerCase())
+          );
+          if (file) {
+            onVideoPicked(file, '');
+          } else if ((payload.paths || []).length) {
+            setStatus('不支援的檔案格式，請拖 .mp4 / .mov / .mkv / .avi / .webm', 'err');
+          }
+        } else {
+          setDragState(false);
+        }
+      });
+      return;
+    }
+
+    // 瀏覽器 fallback（無檔案路徑，僅提示）
+    const dz = $('dropzone');
+    ['dragenter', 'dragover'].forEach((ev) =>
+      dz.addEventListener(ev, (e) => {
+        e.preventDefault();
+        setDragState(true);
+      })
+    );
+    ['dragleave', 'drop'].forEach((ev) =>
+      dz.addEventListener(ev, (e) => {
+        e.preventDefault();
+        setDragState(false);
+      })
+    );
+  }
+
+  // ── 轉換 ──────────────────────────────────────────────────
+  function setBusy(on, text) {
+    busy = on;
+    $('progress').classList.toggle('busy', on);
+    $('btnConvert').disabled = on || !currentVideo;
+    $('btnCancel').disabled = !on;
+    $('btnRecFull').disabled = on;
+    $('btnRecArea').disabled = on;
+    if (text) setStatus(text, on ? '' : undefined);
+    if (!on) $('progressBar').style.width = '0%';
+  }
+
+  async function startConvert() {
+    if (busy) return;
+    if (!currentVideo) {
+      setStatus('先拖一支影片進來，或按上面的虛線框選檔', 'err');
+      return;
+    }
+    if (!invoke) {
+      setStatus('此環境沒有 Tauri 後端（請用 pnpm tauri dev 啟動）', 'err');
+      return;
+    }
+    setBusy(true, '正在分析影片...');
+    try {
+      await invoke('start_convert', { videoPath: currentVideo, config });
+    } catch (e) {
+      setBusy(false);
+      setStatus(String(e), 'err');
+    }
+  }
+
+  async function cancelConvert() {
+    if (!invoke) return;
+    try {
+      await invoke('cancel_convert');
+      setBusy(false);
+      setStatus('已取消');
+    } catch (e) {
+      setStatus(String(e), 'err');
+    }
+  }
+
+  async function openFolder() {
+    if (!invoke) return;
+    try {
+      await invoke('open_output_dir', { videoPath: currentVideo, config });
+    } catch (e) {
+      setStatus(String(e), 'err');
+    }
+  }
+
+  // ── 錄影 ──────────────────────────────────────────────────
+  async function startRecording(area) {
+    if (busy) return;
+    if (!invoke) return setStatus('此環境沒有 Tauri 後端', 'err');
+    try {
+      setStatus(area ? '請拖曳框選要錄製的區域...' : '準備錄製全螢幕...');
+      await invoke('start_recording', { area: !!area, config: readConfigFromUi() });
+    } catch (e) {
+      setStatus('錄影失敗：' + e, 'err');
+    }
+  }
+
+  // ── 儲存目錄 ──────────────────────────────────────────────
+  async function pickDir() {
+    if (!invoke) return;
+    try {
+      const dir = await invoke('pick_output_dir');
+      if (dir) {
+        config.outputDir = dir;
+        renderSavePath();
+        await persist();
+      }
+    } catch (e) {
+      setStatus(String(e), 'err');
+    }
+  }
+
+  async function resetDir() {
+    config.outputDir = null;
+    renderSavePath();
+    await persist();
+    setStatus('儲存位置已重設為預設');
+  }
+
+  // ── 初始化 ────────────────────────────────────────────────
+  function bind() {
+    ['recFps', 'recRes', 'recFormat', 'fps', 'grid', 'sensitivity'].forEach((id) =>
+      $(id).addEventListener('change', scheduleSave)
+    );
+    ['smartFilter', 'autoConvert', 'openFolder'].forEach((id) =>
+      $(id).addEventListener('change', scheduleSave)
+    );
+
+    $('smartFilter').addEventListener('change', (e) => {
+      $('sensitivity').disabled = !e.target.checked;
+    });
+
+    $('roiEnabled').addEventListener('change', async (e) => {
+      const on = e.target.checked;
+      $('btnPickRoi').disabled = !on;
+      renderRoi(config.roi, on);
+      scheduleSave();
+      if (on && (config.roi[2] - config.roi[0] < 0.01 || config.roi[3] - config.roi[1] < 0.01)) {
+        await pickRoi();
+      }
+    });
+
+    $('dropzone').addEventListener('click', pickVideo);
+    $('dropzone').addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        pickVideo();
+      }
+    });
+
+    $('btnPickRoi').addEventListener('click', pickRoi);
+    $('btnConvert').addEventListener('click', startConvert);
+    $('btnCancel').addEventListener('click', cancelConvert);
+    $('btnOpen').addEventListener('click', openFolder);
+    $('btnPickDir').addEventListener('click', pickDir);
+    $('btnResetDir').addEventListener('click', resetDir);
+    $('btnRecFull').addEventListener('click', () => startRecording(false));
+    $('btnRecArea').addEventListener('click', () => startRecording(true));
+
+    $('hotkeyBtn').addEventListener('click', startHotkeyCapture);
+    $('btnResetAll').addEventListener('click', resetAll);
+    document.addEventListener('keydown', onHotkeyKeydown, true);
+
+    $('btnConvert').disabled = true;
+    $('btnCancel').disabled = true;
+    $('btnOpen').disabled = true;
+  }
+
+  async function pickRoi() {
+    if (!invoke || !currentVideo) {
+      setStatus('先選一支影片才能框選範圍', 'err');
+      return;
+    }
+    try {
+      await invoke('pick_roi', { videoPath: currentVideo });
+      setStatus('在彈出的視窗裡拖曳框出要保留的範圍');
+    } catch (e) {
+      setStatus('框選失敗：' + e, 'err');
+    }
+  }
+
+  async function loadConfig() {
+    if (!invoke) return;
+    try {
+      const c = await invoke('get_config');
+      if (c && typeof c === 'object') {
+        config = {
+          ...DEFAULTS,
+          ...c,
+          hotkey: { ...DEFAULTS.hotkey, ...(c.hotkey || {}) },
+        };
+        if (!Array.isArray(config.roi) || config.roi.length !== 4) config.roi = [0, 0, 1, 1];
+      }
+    } catch (e) {
+      console.warn('get_config failed', e);
+    }
+  }
+
+  async function listenEvents() {
+    if (!T?.event?.listen) return;
+    await T.event.listen('convert-progress', ({ payload }) => {
+      if (!payload) return;
+      if (typeof payload.percent === 'number') {
+        $('progressBar').style.width = Math.max(0, Math.min(100, payload.percent)) + '%';
+      }
+      if (payload.message) setStatus(payload.message);
+    });
+    await T.event.listen('convert-done', ({ payload }) => {
+      setBusy(false);
+      if (payload?.ok) {
+        setStatus(payload.message || '轉換完成', 'ok');
+        $('progressBar').style.width = '100%';
+        if (typeof payload.count === 'number') {
+          const el = $('fiMeta');
+          if (el) el.textContent = `${payload.count} 張 · 已輸出`;
+        }
+        $('btnOpen').disabled = false;
+      } else {
+        setStatus(payload?.message || '轉換失敗', 'err');
+      }
+    });
+    await T.event.listen('recording-state', ({ payload }) => {
+      const on = !!payload?.recording;
+      $('btnRecFull').classList.toggle('recording', on);
+      $('btnRecFull').disabled = on;
+      $('btnRecArea').disabled = on;
+      $('btnConvert').disabled = on || !currentVideo;
+      if (payload?.message) setStatus(payload.message, on ? '' : undefined);
+      if (payload?.videoPath) onVideoPicked(payload.videoPath, '');
+    });
+
+    await T.event.listen('roi-done', ({ payload }) => {
+      const r = payload?.roi;
+      if (Array.isArray(r) && r.length === 4) {
+        config.roi = r;
+        config.roiEnabled = true;
+        $('roiEnabled').checked = true;
+        $('btnPickRoi').disabled = false;
+        renderRoi(r, true);
+        setStatus('已套用裁切範圍', 'ok');
+      }
+    });
+
+    await T.event.listen('recording-done', ({ payload }) => {
+      $('btnRecFull').disabled = false;
+      $('btnRecArea').disabled = false;
+      $('btnRecFull').classList.remove('recording');
+      if (payload?.ok && payload.videoPath) {
+        onVideoPicked(payload.videoPath, '剛錄好的影片');
+      } else {
+        setStatus(payload?.message || '錄影失敗', 'err');
+        $('btnConvert').disabled = !currentVideo;
+      }
+    });
+  }
+
+  async function boot() {
+    bind();
+    await loadConfig();
+    applyConfigToUi();
+    await initDragDrop();
+    await listenEvents();
+    setStatus(invoke ? '等待影片...' : '未連上 Tauri 後端');
+  }
+
+  window.addEventListener('DOMContentLoaded', boot);
+})();

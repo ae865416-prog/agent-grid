@@ -1,0 +1,225 @@
+//! 螢幕錄影：Windows Graphics Capture（含滑鼠游標）+ Media Foundation H.264 硬體編碼。
+//!
+//! 停止流程刻意拆成「外部旗標 + 共用 encoder」：
+//! - `stop` 旗標讓 handler 不再送新幀
+//! - encoder 放在 `Arc<Mutex<Option<_>>>`，由外部 `take()` 後 `finish()`，
+//!   這樣就算畫面完全靜止、WGC 不送幀，檔案也一定收得乾淨。
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use anyhow::{anyhow, Result};
+use parking_lot::Mutex;
+
+use windows_capture::capture::{CaptureControl, Context as CapContext, GraphicsCaptureApiHandler};
+use windows_capture::encoder::{
+    AudioSettingsBuilder, ContainerSettingsBuilder, ContainerSettingsSubType, VideoEncoder,
+    VideoSettingsBuilder, VideoSettingsSubType,
+};
+use windows_capture::frame::Frame;
+use windows_capture::graphics_capture_api::InternalCaptureControl;
+use windows_capture::monitor::Monitor;
+use windows_capture::settings::{
+    ColorFormat, CursorCaptureSettings, DirtyRegionSettings, DrawBorderSettings,
+    MinimumUpdateIntervalSettings, SecondaryWindowSettings, Settings,
+};
+
+pub type HandlerError = Box<dyn std::error::Error + Send + Sync>;
+pub type SharedEncoder = Arc<Mutex<Option<VideoEncoder>>>;
+
+pub struct RecFlags {
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub path: PathBuf,
+    pub encoder: SharedEncoder,
+    pub stop: Arc<AtomicBool>,
+}
+
+pub struct ScreenRecorder {
+    encoder: SharedEncoder,
+    stop: Arc<AtomicBool>,
+}
+
+impl GraphicsCaptureApiHandler for ScreenRecorder {
+    type Flags = RecFlags;
+    type Error = HandlerError;
+
+    fn new(ctx: CapContext<Self::Flags>) -> std::result::Result<Self, Self::Error> {
+        let flags = &ctx.flags;
+        let encoder = VideoEncoder::new(
+            VideoSettingsBuilder::new(flags.width, flags.height)
+                .sub_type(VideoSettingsSubType::H264)
+                .frame_rate(flags.fps)
+                .bitrate(bitrate_for(flags.width, flags.height, flags.fps)),
+            AudioSettingsBuilder::new().disabled(true),
+            ContainerSettingsBuilder::new().sub_type(ContainerSettingsSubType::MPEG4),
+            &flags.path,
+        )
+        .map_err(|e| anyhow!("建立編碼器失敗：{e}"))?;
+
+        *flags.encoder.lock() = Some(encoder);
+
+        Ok(Self {
+            encoder: flags.encoder.clone(),
+            stop: flags.stop.clone(),
+        })
+    }
+
+    fn on_frame_arrived(
+        &mut self,
+        frame: &mut Frame,
+        _capture_control: InternalCaptureControl,
+    ) -> std::result::Result<(), Self::Error> {
+        if self.stop.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        // 這裡的 lock 同時保護「外部 finish」與「送幀」，不會有半途截斷
+        let mut guard = self.encoder.lock();
+        if let Some(enc) = guard.as_mut() {
+            enc.send_frame(frame).map_err(|e| anyhow!("送幀失敗：{e}"))?;
+        }
+        Ok(())
+    }
+
+    fn on_closed(&mut self) -> std::result::Result<(), Self::Error> {
+        self.stop.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+fn bitrate_for(width: u32, height: u32, fps: u32) -> u32 {
+    let per_sec = width as f64 * height as f64 * fps as f64;
+    ((per_sec * 0.09) as u32).clamp(4_000_000, 40_000_000)
+}
+
+pub struct StartedRecording {
+    pub control: CaptureControl<ScreenRecorder, HandlerError>,
+    pub encoder: SharedEncoder,
+    pub stop: Arc<AtomicBool>,
+    pub size: (u32, u32),
+}
+
+/// 螢幕像素尺寸（純 Win32，不碰 WinRT / COM，可安全在 IPC 執行緒呼叫）。
+pub fn display_size() -> (u32, u32) {
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN,
+        };
+        (
+            GetSystemMetrics(SM_CXSCREEN).max(1) as u32,
+            GetSystemMetrics(SM_CYSCREEN).max(1) as u32,
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        (1920, 1080)
+    }
+}
+
+/// 依設定換算目標錄影尺寸。
+pub fn target_size(resolution: &str) -> Result<(u32, u32)> {
+    let (sw, sh) = display_size();
+    Ok(match resolution {
+        "1080" => (1920, 1080),
+        "720" => (1280, 720),
+        _ => (sw, sh),
+    })
+}
+
+/// 開始錄製主螢幕。`path` 是 mp4 原始檔路徑。
+pub fn start(path: PathBuf, fps: u32, size: (u32, u32)) -> Result<StartedRecording> {
+    let monitor = Monitor::primary().map_err(|e| anyhow!("抓不到主螢幕：{e}"))?;
+
+    let encoder: SharedEncoder = Arc::new(Mutex::new(None));
+    let stop = Arc::new(AtomicBool::new(false));
+
+    let flags = RecFlags {
+        width: size.0,
+        height: size.1,
+        fps,
+        path,
+        encoder: encoder.clone(),
+        stop: stop.clone(),
+    };
+
+    let settings = Settings::new(
+        monitor,
+        CursorCaptureSettings::WithCursor,
+        // 這台系統不支援切換擷取邊框（需要較新的 Windows API），沿用系統預設
+        DrawBorderSettings::Default,
+        SecondaryWindowSettings::Default,
+        MinimumUpdateIntervalSettings::Default,
+        DirtyRegionSettings::Default,
+        ColorFormat::Rgba8,
+        flags,
+    );
+
+    let control = ScreenRecorder::start_free_threaded(settings)
+        .map_err(|e| anyhow!("啟動螢幕擷取失敗：{e}"))?;
+
+    Ok(StartedRecording {
+        control,
+        encoder,
+        stop,
+        size,
+    })
+}
+
+/// 停止並完成檔案。呼叫後 mp4 一定可以播放。
+pub fn stop(rec: StartedRecording) -> Result<()> {
+    rec.stop.store(true, Ordering::SeqCst);
+
+    let guard = rec.encoder.lock().take();
+    if let Some(enc) = guard {
+        enc.finish().map_err(|e| anyhow!("結束編碼失敗：{e}"))?;
+    }
+
+    // 等擷取執行緒結束（handler 已經不再送幀）
+    let _ = rec.control.stop();
+    Ok(())
+}
+
+/// 錄影檔名：`錄影_20261205_164530.mp4`
+pub fn recording_filename(stamp: &str, ext: &str) -> String {
+    format!("錄影_{stamp}.{ext}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bitrate_stays_in_sane_range() {
+        assert!(bitrate_for(3840, 2160, 60) <= 40_000_000);
+        assert!(bitrate_for(1280, 720, 15) >= 4_000_000);
+    }
+
+    #[test]
+    fn filename_shape() {
+        assert_eq!(recording_filename("20261205_164530", "mp4"), "錄影_20261205_164530.mp4");
+    }
+
+    /// 真的錄 3 秒桌面，驗證 mp4 收得乾淨。
+    /// `cargo test --lib record_three_seconds -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn record_three_seconds() {
+        use std::time::Duration;
+
+        std::fs::create_dir_all("../artifacts").ok();
+        let path = std::path::PathBuf::from("../artifacts/test_rec.mp4");
+        let _ = std::fs::remove_file(&path);
+
+        let started = start(path.clone(), 30, (1280, 720)).expect("啟動錄影失敗");
+        println!("recording 3s ...");
+        std::thread::sleep(Duration::from_secs(3));
+        stop(started).expect("停止錄影失敗");
+
+        let len = std::fs::metadata(&path).expect("找不到錄影檔").len();
+        println!("file size = {len} bytes");
+        assert!(len > 20_000, "檔案太小，可能沒錄到幀：{len}");
+    }
+}

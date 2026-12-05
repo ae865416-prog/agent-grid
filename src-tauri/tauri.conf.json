@@ -1,0 +1,52 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "AgentGrid",
+  "version": "0.1.0",
+  "identifier": "com.icyfirer.agentgrid",
+  "build": {
+    "frontendDist": "../src"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "label": "main",
+        "title": "螢幕錄影 ➔ AI 網格大圖",
+        "width": 780,
+        "height": 920,
+        "minWidth": 780,
+        "minHeight": 700,
+        "resizable": false,
+        "maximizable": false,
+        "fullscreen": false,
+        "center": false,
+        "theme": "Dark",
+        "backgroundColor": "#151517"
+      }
+    ],
+    "security": {
+      "csp": null,
+      "assetProtocol": {
+        "enable": true,
+        "scope": ["**"]
+      }
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.ico"
+    ],
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser",
+        "displayLanguageSelector": false,
+        "languages": ["TradChinese"]
+      }
+    }
+  }
+}

@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>螢幕錄影 → AI 網格大圖</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app">
+    <main class="content" id="content">
+      <header class="hero">
+        <h1>螢幕錄影 <span class="arrow">&#8594;&#xFE0E;</span> AI 網格大圖</h1>
+        <p class="sub">拖曳影片進來，自動切成給 AI 視覺模型看的連續網格大圖</p>
+      </header>
+
+      <section class="dropzone" id="dropzone" tabindex="0" role="button" aria-label="選擇影片檔">
+        <div class="dz-play" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="18" height="18"><path d="M8 5.2v13.6L19 12z" fill="#fff"/></svg>
+        </div>
+        <div class="dz-main">把影片拖進來，或點一下這裡選檔</div>
+        <div class="dz-hint">支援 .mp4　.mov　.mkv　.avi　.webm</div>
+      </section>
+
+      <div class="fileinfo" id="fileinfo" hidden>
+        <span class="fi-name" id="fiName"></span>
+        <span class="fi-meta" id="fiMeta"></span>
+      </div>
+
+      <!-- 螢幕錄影 -->
+      <section class="card">
+        <div class="card-head">
+          <span>螢幕錄影</span>
+          <span class="card-head-hint">硬體加速擷取 · 自動寫入游標</span>
+        </div>
+        <div class="row">
+          <div class="field">
+            <span class="lbl">錄影幀率</span>
+            <select id="recFps" class="sel">
+              <option value="30">30 FPS</option>
+              <option value="60">60 FPS</option>
+              <option value="15">15 FPS</option>
+            </select>
+          </div>
+          <div class="field">
+            <span class="lbl">錄影解析度</span>
+            <select id="recRes" class="sel">
+              <option value="native">原始解析度 (100%)</option>
+              <option value="1080">1080p (1920x1080)</option>
+              <option value="720">720p (1280x720)</option>
+            </select>
+          </div>
+          <div class="field">
+            <span class="lbl">儲存格式</span>
+            <select id="recFormat" class="sel">
+              <option value="mp4">.mp4 (H.264)</option>
+              <option value="mkv">.mkv</option>
+              <option value="webm">.webm</option>
+            </select>
+          </div>
+        </div>
+        <div class="row rec-btns">
+          <button class="btn rec" id="btnRecFull"><span class="rec-dot"></span>錄製全螢幕</button>
+          <button class="btn rec alt" id="btnRecArea">
+            <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M4 8V6a2 2 0 0 1 2-2h2M16 4h2a2 2 0 0 1 2 2v2M20 16v2a2 2 0 0 1-2 2h-2M8 20H6a2 2 0 0 1-2-2v-2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+            框選區域錄影
+          </button>
+          <span class="hotkey-label">停止熱鍵</span>
+          <button class="btn mini hotkey" id="hotkeyBtn" title="點一下，然後按下想用的鍵（Esc 取消）">F9</button>
+        </div>
+      </section>
+
+      <!-- 抽幀與排版 -->
+      <section class="card">
+        <div class="row">
+          <div class="field">
+            <span class="lbl">抽幀頻率</span>
+            <select id="fps" class="sel">
+              <option value="1">1 fps</option>
+              <option value="2">2 fps</option>
+              <option value="3">3 fps</option>
+              <option value="4">4 fps</option>
+              <option value="5">5 fps</option>
+              <option value="8">8 fps</option>
+            </select>
+          </div>
+          <div class="field">
+            <span class="lbl">單張大圖排版</span>
+            <select id="grid" class="sel">
+              <option value="3x3">3x3 (9格)</option>
+              <option value="3x4">3x4 (12格)</option>
+              <option value="4x4">4x4 (16格)</option>
+              <option value="4x5">4x5 (20格)</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="row inline">
+          <label class="chk"><input type="checkbox" id="smartFilter"><span class="box"></span>自動過濾靜止畫面</label>
+          <div class="field tight">
+            <span class="lbl">靈敏度</span>
+            <select id="sensitivity" class="sel">
+              <option value="0.05">極高 (0.05%)</option>
+              <option value="0.1">高 (0.1%)</option>
+              <option value="0.5">中 (0.5%)</option>
+              <option value="1.5">低 (1.5%)</option>
+            </select>
+          </div>
+          <span class="note">色差 &gt; 8 的像素佔全畫面多少比例</span>
+        </div>
+
+        <div class="row inline wrap">
+          <label class="chk"><input type="checkbox" id="autoConvert"><span class="box"></span>選檔 / 拖曳 / 錄影後直接開始轉換</label>
+          <label class="chk"><input type="checkbox" id="openFolder"><span class="box"></span>轉換完成自動開啟資料夾</label>
+        </div>
+
+        <div class="row inline">
+          <label class="chk"><input type="checkbox" id="roiEnabled"><span class="box"></span>只擷取局部區域（框選重點範圍）</label>
+          <button class="btn mini" id="btnPickRoi" disabled>框選範圍...</button>
+          <span class="roi-coord" id="roiCoord">x 0.0%~100.0%　y 0.0%~100.0%</span>
+        </div>
+      </section>
+
+      <!-- 儲存位置 -->
+      <section class="card">
+        <div class="card-head"><span>儲存位置</span></div>
+        <div class="row save-row">
+          <span class="save-text" id="saveText">自動存在原影片旁，並建立子資料夾</span>
+          <div class="save-btns">
+            <button class="btn dark" id="btnPickDir">指定目錄...</button>
+            <button class="btn ghost" id="btnResetDir">重設為預設</button>
+          </div>
+        </div>
+      </section>
+
+      <div class="settings-foot">
+        <span class="foot-hint">所有設定都會自動記住，下次打開直接沿用</span>
+        <button class="btn ghost mini" id="btnResetAll">還原預設設定</button>
+      </div>
+    </main>
+
+    <div class="progress" id="progress"><div class="bar" id="progressBar"></div></div>
+
+    <footer class="footer">
+      <span class="status" id="status">等待影片...</span>
+      <div class="footer-btns">
+        <button class="btn primary" id="btnConvert">開始轉換</button>
+        <button class="btn dark" id="btnCancel">取消</button>
+        <button class="btn dark" id="btnOpen">開啟資料夾</button>
+      </div>
+    </footer>
+  </div>
+  <script src="app.js"></script>
+</body>
+</html>
