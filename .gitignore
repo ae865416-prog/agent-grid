@@ -22,6 +22,7 @@ node_modules/
 *.webm
 /Screenshot_*.png
 /*_grid_*.jpg
+*_AI圖組/
 
 # ── 私人文件：交接檔、代理設定、環境檔 ───────────────
 /HANDOFF.md

@@ -122,23 +122,81 @@ pub fn open_output_dir(
 
 // ── ROI 框選視窗 ──────────────────────────────────────────
 
+/// 開 ROI 框選視窗。
+///
+/// **只做參數檢查就立刻回 `Ok`**，抽幀與建視窗全部丟背景執行緒——
+/// 在 IPC 執行緒直接跑 ffmpeg 或 `WebviewWindowBuilder::build()` 會死鎖，
+/// 轉檔剛結束時最容易撞上（症狀就是「切完圖再點框選 → 全白視窗卡死」）。
 #[tauri::command]
-pub fn pick_roi(
-    app: AppHandle,
-    video_path: String,
-    state: State<'_, AppState>,
-) -> Result<(), String> {
+pub fn pick_roi(app: AppHandle, video_path: String) -> Result<(), String> {
     let video = PathBuf::from(&video_path);
     if !video.exists() {
         return Err("找不到影片檔".into());
     }
+    if !util::is_video(&video) {
+        return Err("不支援的檔案格式".into());
+    }
 
+    // 連點兩下不要排兩份工作
+    {
+        let state = app.state::<AppState>();
+        if state.roi_opening.swap(true, Ordering::SeqCst) {
+            util::trace("[roi] 已在開啟中，忽略重複請求");
+            return Ok(());
+        }
+    }
+
+    std::thread::spawn(move || {
+        let state = app.state::<AppState>();
+        let result = open_roi_window(&app, &state, &video);
+        state.roi_opening.store(false, Ordering::SeqCst);
+
+        match result {
+            Ok(()) => {
+                util::trace("[roi] 視窗就緒");
+                let _ = app.emit("roi-ready", ());
+            }
+            Err(msg) => {
+                util::trace(&format!("[roi] 開啟失敗：{msg}"));
+                // 失敗一定要回報，否則使用者只會看到「按了沒反應」
+                let _ = app.emit("roi-error", serde_json::json!({ "message": msg }));
+            }
+        }
+    });
+
+    Ok(())
+}
+
+/// 抽第一幀 + 把 ROI 視窗叫起來。**只能從一般執行緒呼叫**（不可在 IPC 執行緒）。
+fn open_roi_window(
+    app: &AppHandle,
+    state: &AppState,
+    video: &std::path::Path,
+) -> Result<(), String> {
     let exe = ffmpeg::ensure().map_err(|e| e.to_string())?;
     let dir = std::env::temp_dir().join("AgentGrid");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let frame = dir.join("roi_frame.png");
-    let _ = std::fs::remove_file(&frame);
 
+    // 每次用不同檔名：換一支影片時 asset protocol 的 URL 才會跟著變，
+    // 不然瀏覽器會直接拿快取裡上一支影片的圖。
+    let frame = dir.join(format!(
+        "roi_frame_{}.png",
+        chrono::Local::now().format("%Y%m%d_%H%M%S_%3f")
+    ));
+
+    // 順手清掉前幾次的暫存首幀
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with("roi_frame") && path != frame {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+
+    // 4K 首幀存成 PNG 可能 5~10MB，asset protocol 傳這麼大一張會拖慢首繪；
+    // 縮到寬 1280 足夠框選用（比 1280 窄的影片維持原尺寸，不放大）。
     let mut cmd = std::process::Command::new(exe);
     #[cfg(windows)]
     {
@@ -147,8 +205,15 @@ pub fn pick_roi(
     }
     let status = cmd
         .args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
-        .arg(&video)
-        .args(["-frames:v", "1", "-update", "1"])
+        .arg(video)
+        .args([
+            "-frames:v",
+            "1",
+            "-vf",
+            "scale='min(1280,iw)':-2",
+            "-update",
+            "1",
+        ])
         .arg(&frame)
         .status()
         .map_err(|e| format!("抽第一幀失敗：{e}"))?;
@@ -161,14 +226,20 @@ pub fn pick_roi(
     *state.roi_context.lock() = Some(crate::RoiContext {
         frame_path: frame.to_string_lossy().to_string(),
         roi,
-        video: video_path,
+        video: video.to_string_lossy().to_string(),
     });
 
+    // 視窗已經開著 → 不要 close 再 build：close 是非同步的，
+    // 同一個 label 立刻重建會失敗（就又是一個白窗）。改成叫前端重抓上下文換圖。
     if let Some(w) = app.get_webview_window("roi") {
-        let _ = w.close();
+        let _ = w.show();
+        let _ = w.unminimize();
+        let _ = w.set_focus();
+        let _ = w.eval("window.__reloadRoi && window.__reloadRoi()");
+        return Ok(());
     }
 
-    tauri::WebviewWindowBuilder::new(&app, "roi", tauri::WebviewUrl::App("roi.html".into()))
+    tauri::WebviewWindowBuilder::new(app, "roi", tauri::WebviewUrl::App("roi.html".into()))
         .title("框選範圍")
         .inner_size(1080.0, 780.0)
         .min_inner_size(640.0, 480.0)

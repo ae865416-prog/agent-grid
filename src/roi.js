@@ -113,13 +113,24 @@
     }
     // 給自動化測試用的鉤子（不影響正常操作）
     window.__testApply = () => invoke('apply_roi', { roi });
+    // 視窗已經開著時又換了一支影片：後端會 eval 這支叫前端重抓上下文
+    window.__reloadRoi = () => loadCtx();
+
+    await loadCtx();
+    window.addEventListener('resize', paint);
+  }
+
+  /** 向後端要第一幀與目前的 ROI，載入圖片並重畫 */
+  async function loadCtx() {
     const ctx = await invoke('get_roi_context');
     if (!ctx?.framePath) {
       empty.hidden = false;
-      return;
+      return false;
     }
+    empty.hidden = true;
     if (Array.isArray(ctx.roi) && ctx.roi.length === 4) roi = ctx.roi.map(clamp01);
 
+    frame.style.opacity = '0';
     frame.onload = () => {
       frame.style.opacity = '1';
       paint();
@@ -128,8 +139,7 @@
       empty.hidden = false;
     };
     frame.src = convertFileSrc ? convertFileSrc(ctx.framePath) : ctx.framePath;
-
-    window.addEventListener('resize', paint);
+    return true;
   }
 
   boot();

@@ -433,7 +433,7 @@
     }
     try {
       await invoke('pick_roi', { videoPath: currentVideo });
-      setStatus('在彈出的視窗裡拖曳框出要保留的範圍');
+      setStatus('正在準備框選畫面…');
     } catch (e) {
       setStatus('框選失敗：' + e, 'err');
     }
@@ -499,6 +499,15 @@
         renderRoi(r, true);
         setStatus('已套用裁切範圍', 'ok');
       }
+    });
+
+    // 抽幀或開視窗失敗（後端已改成背景作業，錯誤只能靠事件回報）
+    await T.event.listen('roi-error', ({ payload }) => {
+      setStatus(payload?.message || '開不了框選視窗', 'err');
+    });
+
+    await T.event.listen('roi-ready', () => {
+      setStatus('在彈出的視窗裡拖曳框出要保留的範圍');
     });
 
     await T.event.listen('recording-done', ({ payload }) => {

@@ -47,6 +47,8 @@ pub struct AppState {
     pub roi_context: Mutex<Option<RoiContext>>,
     /// 錄影啟動流程中的防重入鎖（啟動要丟到背景執行緒，避免 IPC 執行緒碰 WinRT 死鎖）
     pub starting: AtomicBool,
+    /// ROI 視窗開啟中的防重入鎖（同樣的理由：抽幀＋建視窗都在背景執行緒）
+    pub roi_opening: AtomicBool,
 }
 
 /// 決定視窗左上角：記住的位置若還在工作區內就沿用，否則置中。
@@ -261,6 +263,7 @@ pub fn run() {
                 recorder: Mutex::new(None),
                 roi_context: Mutex::new(None),
                 starting: AtomicBool::new(false),
+                roi_opening: AtomicBool::new(false),
             });
 
             if let Some(win) = app.get_webview_window("main") {
@@ -294,12 +297,51 @@ pub fn run() {
                     if std::env::var("AGENTGRID_TEST_RECBAR").is_ok() {
                         let _ = commands::show_recbar(&handle);
                     }
+                    // 模擬使用者回報的重現步驟：先跑一次完整轉檔，完成後立刻點「框選範圍」。
+                    // 這是原本必死的時機窗（轉檔剛結束、主執行緒正在收 UI 事件）。
+                    if let Ok(vp) = std::env::var("AGENTGRID_TEST_CONVERT_THEN_ROI") {
+                        use tauri::Listener;
+                        let h_listen = handle.clone();
+                        let vp_listen = vp.clone();
+                        let _ = handle.listen("convert-done", move |_| {
+                            let h = h_listen.clone();
+                            let vp = vp_listen.clone();
+                            std::thread::spawn(move || {
+                                std::thread::sleep(std::time::Duration::from_millis(120));
+                                trace("[test] convert-done -> pick_roi");
+                                if let Err(e) = commands::pick_roi(h, vp) {
+                                    trace(&format!("[test] pick_roi err {e}"));
+                                }
+                            });
+                        });
+                        let cfg = handle.state::<AppState>().config.lock().clone();
+                        let _ = commands::start_convert(handle.clone(), vp, cfg);
+                    }
                     if let Ok(vp) = std::env::var("AGENTGRID_TEST_ROI") {
-                        let state = handle.state::<AppState>();
-                        let _ = commands::pick_roi(handle.clone(), vp, state);
+                        let _ = commands::pick_roi(handle.clone(), vp.clone());
+
+                        // 視窗已經開著時再點一次「框選範圍」：
+                        // 不能走 close→build（同 label 立刻重建會失敗、又是白窗）
+                        if std::env::var("AGENTGRID_TEST_ROI_REOPEN").is_ok() {
+                            let h2 = handle.clone();
+                            std::thread::spawn(move || {
+                                std::thread::sleep(std::time::Duration::from_millis(2500));
+                                trace("[test] reopen pick_roi");
+                                if let Err(e) = commands::pick_roi(h2, vp) {
+                                    trace(&format!("[test] reopen err {e}"));
+                                }
+                            });
+                        }
                     }
                     if std::env::var("AGENTGRID_TEST_ROI_APPLY").is_ok() {
-                        std::thread::sleep(std::time::Duration::from_millis(2500));
+                        // 抽幀與建視窗都在背景執行緒了，這裡先等視窗真的出現再觸發套用
+                        for _ in 0..60 {
+                            if handle.get_webview_window("roi").is_some() {
+                                break;
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(200));
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(1800));
                         if let Some(w) = handle.get_webview_window("roi") {
                             let _ = w.eval("window.__testApply && window.__testApply()");
                             trace("[test] roi apply eval sent");
