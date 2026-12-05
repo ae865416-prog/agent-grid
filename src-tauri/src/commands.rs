@@ -812,6 +812,21 @@ pub struct CaptureWindowInfo {
 #[tauri::command]
 pub fn list_capture_windows() -> Vec<CaptureWindowInfo> {
     use windows_capture::window::Window;
+
+    /// 這些程序底下的視窗是 UWP 框架殼，WGC 擷取會直接失敗
+    /// （`Failed to convert item to GraphicsCaptureItem`），一律不要列出來。
+    const BLOCKED_PROC: &[&str] = &[
+        "ApplicationFrameHost.exe",
+        "TextInputHost.exe",
+        "ShellExperienceHost.exe",
+        "SearchHost.exe",
+        "StartMenuExperienceHost.exe",
+        "LockApp.exe",
+        "SystemSettings.exe",
+        "Widgets.exe",
+        "WidgetService.exe",
+    ];
+
     let mut out = Vec::new();
     if let Ok(list) = Window::enumerate() {
         for w in list {
@@ -825,6 +840,12 @@ pub fn list_capture_windows() -> Vec<CaptureWindowInfo> {
             let process = w.process_name().unwrap_or_default();
             // 自己（AgentGrid）不要列進去，不然會錄到自己
             if process.eq_ignore_ascii_case("agent-grid.exe") {
+                continue;
+            }
+            if BLOCKED_PROC
+                .iter()
+                .any(|p| process.eq_ignore_ascii_case(p))
+            {
                 continue;
             }
             // 太小的視窗（小工具、提示條）錄出來沒意義，也不給選
