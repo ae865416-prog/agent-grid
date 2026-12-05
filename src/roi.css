@@ -8,6 +8,8 @@
 }
 
 * { box-sizing: border-box; margin: 0; padding: 0; }
+/* .empty / .sel 有自己的 display，會蓋掉 UA 的 [hidden]{display:none}，這裡補回來 */
+[hidden] { display: none !important; }
 
 html, body {
   height: 100%;
@@ -75,11 +77,25 @@ html, body {
   box-shadow: 0 0 0 1px #2f2f35;
 }
 
-/* 選取框：外面壓暗，框內透出原圖 */
+/* 框外壓暗：用 clip-path 在遮罩上挖洞，
+   框很小的時候也不會像 box-shadow 那樣把整個畫面塗黑 */
+.mask {
+  position: absolute;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.55);
+  pointer-events: none;
+  --l: 0px; --t: 0px; --r: 100%; --b: 100%;
+  clip-path: polygon(
+    0 0, 100% 0, 100% 100%, 0 100%, 0 0,
+    var(--l) var(--t), var(--l) var(--b), var(--r) var(--b), var(--r) var(--t), var(--l) var(--t)
+  );
+}
+
+/* 選取框：外框紅線，內外亮度交給上面的 .mask */
 .sel {
   position: absolute;
   border: 2px solid var(--accent);
-  box-shadow: 0 0 0 9999px rgba(0, 0, 0, 0.55);
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.45);
   pointer-events: none;
 }
 

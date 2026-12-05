@@ -116,20 +116,62 @@ pub async fn pick_record_dir(
     Ok(picked.map(|p| p.to_string_lossy().to_string()))
 }
 
+/// 熱鍵註冊後**實際生效**的兩顆鍵（撞鍵或註冊失敗時後端會自動換候選鍵）。
+#[derive(serde::Serialize)]
+pub struct HotkeyApplied {
+    pub stop: crate::config::HotkeyDef,
+    pub start: crate::config::HotkeyDef,
+}
+
+impl HotkeyApplied {
+    fn from_pair(stop: crate::config::HotkeyDef, start: crate::config::HotkeyDef) -> Self {
+        Self { stop, start }
+    }
+}
+
+/// 重註冊兩顆熱鍵並寫回設定；呼叫端只提供「想改的那一顆」，另一顆沿用目前設定。
+fn apply_and_store(
+    app: &AppHandle,
+    state: &State<'_, AppState>,
+    stop: Option<crate::config::HotkeyDef>,
+    start: Option<crate::config::HotkeyDef>,
+) -> Result<HotkeyApplied, String> {
+    let (want_stop, want_start) = {
+        let cfg = state.config.lock();
+        (
+            stop.unwrap_or_else(|| cfg.hotkey.clone()),
+            start.unwrap_or_else(|| cfg.start_hotkey.clone()),
+        )
+    };
+    let (applied_stop, applied_start) = crate::apply_hotkeys(app, &want_stop, &want_start)?;
+
+    let snapshot = {
+        let mut cfg = state.config.lock();
+        cfg.hotkey = applied_stop.clone();
+        cfg.start_hotkey = applied_start.clone();
+        cfg.clone()
+    };
+    config::save(&snapshot).map_err(|e| format!("設定存檔失敗：{e}"))?;
+    Ok(HotkeyApplied::from_pair(applied_stop, applied_start))
+}
+
 #[tauri::command]
 pub fn set_hotkey(
     app: AppHandle,
     hotkey: crate::config::HotkeyDef,
     state: State<'_, AppState>,
-) -> Result<String, String> {
-    let label = crate::apply_hotkey(&app, &hotkey)?;
-    let snapshot = {
-        let mut cfg = state.config.lock();
-        cfg.hotkey = hotkey;
-        cfg.clone()
-    };
-    config::save(&snapshot).map_err(|e| format!("設定存檔失敗：{e}"))?;
-    Ok(label)
+) -> Result<HotkeyApplied, String> {
+    apply_and_store(&app, &state, Some(hotkey), None)
+}
+
+/// 設定「開始錄影」熱鍵（跟停止熱鍵各自獨立）。
+#[tauri::command]
+pub fn set_start_hotkey(
+    app: AppHandle,
+    hotkey: crate::config::HotkeyDef,
+    state: State<'_, AppState>,
+) -> Result<HotkeyApplied, String> {
+    apply_and_store(&app, &state, None, Some(hotkey))
 }
 
 #[tauri::command]
@@ -140,7 +182,7 @@ pub fn reset_config(app: AppHandle, state: State<'_, AppState>) -> Result<AppCon
         cfg.clone()
     };
     config::save(&next).map_err(|e| format!("設定存檔失敗：{e}"))?;
-    if let Err(e) = crate::apply_hotkey(&app, &next.hotkey) {
+    if let Err(e) = crate::apply_hotkeys(&app, &next.hotkey, &next.start_hotkey) {
         log::warn!("還原預設後重設熱鍵失敗：{e}");
     }
     Ok(next)

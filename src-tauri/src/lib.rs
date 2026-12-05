@@ -169,12 +169,11 @@ fn watch_window_position(win: &tauri::WebviewWindow, handle: tauri::AppHandle) {
     });
 }
 
-/// 重新註冊全域熱鍵（停止錄影）。回傳實際套用的顯示字串。
-pub fn apply_hotkey(
-    app: &tauri::AppHandle,
+/// 把熱鍵定義轉成 global-shortcut 的 `Shortcut`。
+fn build_shortcut(
     def: &config::HotkeyDef,
-) -> Result<String, String> {
-    use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
+) -> Result<tauri_plugin_global_shortcut::Shortcut, String> {
+    use tauri_plugin_global_shortcut::{Code, Modifiers, Shortcut};
 
     let code: Code = def
         .code
@@ -191,26 +190,112 @@ pub fn apply_hotkey(
     if def.shift {
         mods |= Modifiers::SHIFT;
     }
-    let shortcut = Shortcut::new(if mods.is_empty() { None } else { Some(mods) }, code);
+    Ok(Shortcut::new(
+        if mods.is_empty() { None } else { Some(mods) },
+        code,
+    ))
+}
+
+/// 停止熱鍵：錄影中就停；沒在錄影就只通知前端顯示提示，不要亂開東西。
+fn on_stop_hotkey(
+    app: &tauri::AppHandle,
+    _sc: &tauri_plugin_global_shortcut::Shortcut,
+    event: tauri_plugin_global_shortcut::ShortcutEvent,
+) {
+    use tauri_plugin_global_shortcut::ShortcutState;
+    if event.state() != ShortcutState::Pressed {
+        return;
+    }
+    let recording = app.state::<AppState>().recorder.lock().is_some();
+    if recording {
+        if let Err(e) = commands::stop_recording(app.clone()) {
+            log::warn!("熱鍵停止錄影失敗：{e}");
+        }
+    } else {
+        let _ = app.emit("hotkey-stop", ());
+    }
+}
+
+/// 開始熱鍵：只在「沒在錄影」時開全螢幕錄影；已經在錄就完全不理它。
+fn on_start_hotkey(
+    app: &tauri::AppHandle,
+    _sc: &tauri_plugin_global_shortcut::Shortcut,
+    event: tauri_plugin_global_shortcut::ShortcutEvent,
+) {
+    use std::sync::atomic::Ordering;
+    use tauri_plugin_global_shortcut::ShortcutState;
+    if event.state() != ShortcutState::Pressed {
+        return;
+    }
+
+    let config_now = app.state::<AppState>().config.lock().clone();
+    let (recording, starting) = {
+        let st = app.state::<AppState>();
+        let recording = st.recorder.lock().is_some();
+        let starting = st.starting.load(Ordering::SeqCst);
+        (recording, starting)
+    };
+    // 啟動流程本身也會擋，這裡先擋掉避免連點堆一堆執行緒
+    if recording || starting {
+        return;
+    }
+
+    let handle = app.clone();
+    std::thread::spawn(move || {
+        if let Err(e) = commands::start_recording(handle, false, config_now) {
+            log::warn!("開始熱鍵啟動錄影失敗：{e}");
+        }
+    });
+}
+
+/// 重新註冊兩顆全域熱鍵（停止 / 開始錄影）。
+/// 回傳**實際生效**的設定（撞鍵或註冊失敗時會自動換候選鍵）。
+pub fn apply_hotkeys(
+    app: &tauri::AppHandle,
+    stop: &config::HotkeyDef,
+    start: &config::HotkeyDef,
+) -> Result<(config::HotkeyDef, config::HotkeyDef), String> {
+    use tauri_plugin_global_shortcut::GlobalShortcutExt;
 
     let gs = app.global_shortcut();
+    // unregister_all 會一次清掉兩顆，所以兩顆必須在同一個地方一起重註冊
     gs.unregister_all().map_err(|e| e.to_string())?;
-    gs.on_shortcut(shortcut, move |app, _sc, event| {
-        if event.state() != ShortcutState::Pressed {
-            return;
-        }
-        let recording = app.state::<AppState>().recorder.lock().is_some();
-        if recording {
-            if let Err(e) = commands::stop_recording(app.clone()) {
-                log::warn!("熱鍵停止錄影失敗：{e}");
-            }
-        } else {
-            let _ = app.emit("hotkey-stop", ());
-        }
-    })
-    .map_err(|e| format!("熱鍵註冊失敗（可能被其他程式占用）：{e}"))?;
 
-    Ok(def.label())
+    let stop_shortcut = build_shortcut(stop)?;
+    gs.on_shortcut(stop_shortcut, on_stop_hotkey)
+        .map_err(|e| format!("停止熱鍵註冊失敗（可能被其他程式占用）：{e}"))?;
+
+    // 開始熱鍵候選：使用者設定 → 預設 F10 → 其他安全牌
+    let mut candidates: Vec<config::HotkeyDef> = vec![start.clone(), config::HotkeyDef::start_default()];
+    for code in ["F11", "F12", "F8", "F7"] {
+        candidates.push(config::HotkeyDef {
+            code: code.into(),
+            ..config::HotkeyDef::start_default()
+        });
+    }
+
+    let mut last_err = String::new();
+    for cand in candidates {
+        // 跟停止熱鍵同一顆 = 一定註冊失敗，直接跳過
+        if cand == *stop {
+            continue;
+        }
+        let shortcut = match build_shortcut(&cand) {
+            Ok(s) => s,
+            Err(e) => {
+                last_err = e;
+                continue;
+            }
+        };
+        match gs.on_shortcut(shortcut, on_start_hotkey) {
+            Ok(_) => return Ok((stop.clone(), cand)),
+            Err(e) => last_err = e.to_string(),
+        }
+    }
+
+    Err(format!(
+        "開始熱鍵註冊失敗（可能被其他程式占用）：{last_err}"
+    ))
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -250,12 +335,14 @@ pub fn run() {
             commands::apply_roi,
             commands::cancel_roi,
             commands::set_hotkey,
+            commands::set_start_hotkey,
             commands::reset_config,
         ])
         .setup(|app| {
             let cfg = config::load();
             let saved_pos = cfg.window_pos;
             let hotkey = cfg.hotkey.clone();
+            let start_hotkey = cfg.start_hotkey.clone();
 
             app.manage(AppState {
                 app: app.handle().clone(),
@@ -280,11 +367,18 @@ pub fn run() {
                 watch_window_position(&win, app.handle().clone());
             }
 
-            if let Err(e) = apply_hotkey(app.handle(), &hotkey) {
-                log::warn!("熱鍵註冊失敗（{}），改用預設 F9：{e}", hotkey.label());
-                let fallback = config::HotkeyDef::default();
-                if let Err(e2) = apply_hotkey(app.handle(), &fallback) {
-                    log::warn!("連 F9 都註冊不了：{e2}");
+            if let Err(e) = apply_hotkeys(app.handle(), &hotkey, &start_hotkey) {
+                log::warn!(
+                    "熱鍵註冊失敗（{} / {}），改用預設 F9 + F10：{e}",
+                    hotkey.label(),
+                    start_hotkey.label()
+                );
+                if let Err(e2) = apply_hotkeys(
+                    app.handle(),
+                    &config::HotkeyDef::default(),
+                    &config::HotkeyDef::start_default(),
+                ) {
+                    log::warn!("連預設熱鍵都註冊不了：{e2}");
                 }
             }
 
@@ -474,8 +568,8 @@ mod tests {
     fn frontend_codes_parse_as_hotkey_codes() {
         use tauri_plugin_global_shortcut::Code;
         for code in [
-            "F9", "F1", "F12", "KeyR", "Digit1", "Numpad5", "PrintScreen", "Home", "End",
-            "PageUp", "PageDown", "Insert", "Delete", "Space", "Tab", "ArrowUp",
+            "F9", "F10", "F11", "F12", "F1", "KeyR", "Digit1", "Numpad5", "PrintScreen", "Home",
+            "End", "PageUp", "PageDown", "Insert", "Delete", "Space", "Tab", "ArrowUp",
         ] {
             assert!(
                 code.parse::<Code>().is_ok(),

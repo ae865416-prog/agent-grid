@@ -6,12 +6,15 @@
   const frame = document.getElementById('frame');
   const stage = document.getElementById('stage');
   const sel = document.getElementById('sel');
+  const mask = document.getElementById('mask');
   const sizeEl = document.getElementById('size');
   const coordEl = document.getElementById('coord');
   const empty = document.getElementById('empty');
 
   // 目前選取範圍（0~1 相對座標）
   let roi = [0, 0, 1, 1];
+  // 上一次「有效」的框：拖太小（誤觸 / 收不到 mousemove）時回復這個值，而不是彈回全畫面
+  let lastValid = [0, 0, 1, 1];
   let dragging = false;
   let sx = 0;
   let sy = 0;
@@ -39,14 +42,39 @@
     };
   }
 
+  function setRoi(next) {
+    roi = next.map(clamp01);
+    paint();
+  }
+
   function paint() {
     const d = drawRect();
+    // #sel 是 position:absolute，定位父層是 .stage；
+    // drawRect() 給的是 viewport 座標，必須先扣掉 stage 的位置，
+    // 否則會整整偏掉 header 高度＋stage padding（紅框拖不動的元凶之一）。
+    const s = stage.getBoundingClientRect();
+    const ox = d.left - s.left;
+    const oy = d.top - s.top;
+
     const [x0, y0, x1, y1] = roi;
+    const l = ox + x0 * d.w;
+    const t = oy + y0 * d.h;
+    const r = ox + x1 * d.w;
+    const b = oy + y1 * d.h;
+
     sel.hidden = false;
-    sel.style.left = d.left + x0 * d.w + 'px';
-    sel.style.top = d.top + y0 * d.h + 'px';
-    sel.style.width = (x1 - x0) * d.w + 'px';
-    sel.style.height = (y1 - y0) * d.h + 'px';
+    sel.style.left = l + 'px';
+    sel.style.top = t + 'px';
+    sel.style.width = Math.max(0, r - l) + 'px';
+    sel.style.height = Math.max(0, b - t) + 'px';
+
+    // 壓暗遮罩改用 clip-path 挖洞：框再小也不會把整個畫面塗黑
+    if (mask) {
+      mask.style.setProperty('--l', l + 'px');
+      mask.style.setProperty('--t', t + 'px');
+      mask.style.setProperty('--r', r + 'px');
+      mask.style.setProperty('--b', b + 'px');
+    }
 
     const pct = (v) => (v * 100).toFixed(1);
     coordEl.textContent = `x ${pct(x0)}%~${pct(x1)}%　y ${pct(y0)}%~${pct(y1)}%`;
@@ -58,6 +86,7 @@
 
   stage.addEventListener('mousedown', (e) => {
     if (e.button !== 0) return;
+    e.preventDefault();
     const p = toRelative(e.clientX, e.clientY);
     dragging = true;
     sx = p.x;
@@ -73,19 +102,25 @@
     paint();
   });
 
-  window.addEventListener('mouseup', () => {
+  function endDrag() {
     if (!dragging) return;
     dragging = false;
-    if (roi[2] - roi[0] < 0.02 || roi[3] - roi[1] < 0.02) {
-      // 太小的框視同誤觸，還原成上一個有效值
-      roi = [0, 0, 1, 1];
+    // 門檻降到 0.005：手抖一下也不會被當成誤觸整個彈回全畫面
+    if (roi[2] - roi[0] < 0.005 || roi[3] - roi[1] < 0.005) {
+      roi = lastValid.slice();
+    } else {
+      lastValid = roi.slice();
     }
     paint();
-  });
+  }
+
+  window.addEventListener('mouseup', endDrag);
+  // 滑到視窗外放開、或視窗失焦，也要正常收尾，不然會卡在 dragging
+  window.addEventListener('blur', endDrag);
 
   document.getElementById('btnReset').addEventListener('click', () => {
-    roi = [0, 0, 1, 1];
-    paint();
+    lastValid = [0, 0, 1, 1];
+    setRoi([0, 0, 1, 1]);
   });
 
   document.getElementById('btnCancel').addEventListener('click', async () => {
@@ -128,7 +163,10 @@
       return false;
     }
     empty.hidden = true;
-    if (Array.isArray(ctx.roi) && ctx.roi.length === 4) roi = ctx.roi.map(clamp01);
+    if (Array.isArray(ctx.roi) && ctx.roi.length === 4) {
+      roi = ctx.roi.map(clamp01);
+      lastValid = roi.slice();
+    }
 
     frame.style.opacity = '0';
     frame.onload = () => {

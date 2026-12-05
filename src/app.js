@@ -16,6 +16,7 @@
     recResolution: 'native',
     recFormat: 'mp4',
     hotkey: { code: 'F9', ctrl: false, alt: false, shift: false },
+    startHotkey: { code: 'F10', ctrl: false, alt: false, shift: false },
     audioSystem: false,
     audioMic: false,
     fps: 1,
@@ -33,10 +34,15 @@
     windowPos: null,
   };
 
-  let config = { ...DEFAULTS, hotkey: { ...DEFAULTS.hotkey } };
+  let config = {
+    ...DEFAULTS,
+    hotkey: { ...DEFAULTS.hotkey },
+    startHotkey: { ...DEFAULTS.startHotkey },
+  };
   let currentVideo = null;
   let busy = false;
-  let capturingHotkey = false;
+  /** 'stop' | 'start' | null —— 目前正在捕捉哪一顆熱鍵 */
+  let captureTarget = null;
   let saveTimer = null;
 
   // ── 狀態列 ────────────────────────────────────────────────
@@ -113,6 +119,7 @@
       recResolution: $('recRes').value,
       recFormat: $('recFormat').value,
       hotkey: config.hotkey,
+      startHotkey: config.startHotkey,
       audioSystem: $('audioSystem').checked,
       audioMic: $('audioMic').checked,
       fps: Number($('fps').value),
@@ -151,18 +158,22 @@
   }
 
   function renderHotkey() {
-    if (capturingHotkey) return;
+    if (captureTarget) return;
     $('hotkeyBtn').textContent = hotkeyLabel(config.hotkey);
+    const startBtn = $('startHotkeyBtn');
+    if (startBtn) startBtn.textContent = hotkeyLabel(config.startHotkey);
   }
 
   function stopCapture() {
-    capturingHotkey = false;
+    captureTarget = null;
     $('hotkeyBtn').classList.remove('capturing');
+    const startBtn = $('startHotkeyBtn');
+    if (startBtn) startBtn.classList.remove('capturing');
     renderHotkey();
   }
 
   async function onHotkeyKeydown(e) {
-    if (!capturingHotkey) return;
+    if (!captureTarget) return;
     e.preventDefault();
     e.stopPropagation();
 
@@ -174,24 +185,35 @@
     if (!code) return;
     if (/^(Control|Shift|Alt|Meta)(Left|Right)$/.test(code)) return;
 
+    const target = captureTarget;
     const def = { code, ctrl: !!e.ctrlKey, alt: !!e.altKey, shift: !!e.shiftKey };
     try {
-      if (invoke) await invoke('set_hotkey', { hotkey: def });
-      config.hotkey = def;
+      if (invoke) {
+        // 後端會回傳實際生效的兩顆鍵（撞鍵時會自動換候選鍵），照它更新顯示
+        const applied = await invoke(target === 'start' ? 'set_start_hotkey' : 'set_hotkey', {
+          hotkey: def,
+        });
+        if (applied?.stop) config.hotkey = applied.stop;
+        if (applied?.start) config.startHotkey = applied.start;
+      } else {
+        config[target === 'start' ? 'startHotkey' : 'hotkey'] = def;
+      }
       stopCapture();
-      setStatus('停止熱鍵改成 ' + hotkeyLabel(def), 'ok');
+      const which = target === 'start' ? '開始熱鍵' : '停止熱鍵';
+      setStatus(`${which}改成 ${hotkeyLabel(target === 'start' ? config.startHotkey : config.hotkey)}`, 'ok');
     } catch (err) {
       stopCapture();
       setStatus(String(err), 'err');
     }
   }
 
-  function startHotkeyCapture() {
-    capturingHotkey = true;
-    const btn = $('hotkeyBtn');
+  function startHotkeyCapture(target) {
+    captureTarget = target;
+    const btn = target === 'start' ? $('startHotkeyBtn') : $('hotkeyBtn');
+    if (!btn) return;
     btn.classList.add('capturing');
     btn.textContent = '按下鍵...';
-    setStatus('按下想用的停止熱鍵（Esc 取消）');
+    setStatus(target === 'start' ? '按下想用的開始錄影熱鍵（Esc 取消）' : '按下想用的停止熱鍵（Esc 取消）');
   }
 
   async function resetAll() {
@@ -199,7 +221,12 @@
     if (!window.confirm('要把所有設定還原成預設嗎？（視窗位置會保留）')) return;
     try {
       const fresh = await invoke('reset_config');
-      config = { ...DEFAULTS, ...(fresh || {}), hotkey: { ...DEFAULTS.hotkey, ...(fresh?.hotkey || {}) } };
+      config = {
+        ...DEFAULTS,
+        ...(fresh || {}),
+        hotkey: { ...DEFAULTS.hotkey, ...(fresh?.hotkey || {}) },
+        startHotkey: { ...DEFAULTS.startHotkey, ...(fresh?.startHotkey || {}) },
+      };
       applyConfigToUi();
       setStatus('已還原預設設定');
     } catch (e) {
@@ -476,7 +503,8 @@
     $('btnRecFull').addEventListener('click', () => startRecording(false));
     $('btnRecArea').addEventListener('click', () => startRecording(true));
 
-    $('hotkeyBtn').addEventListener('click', startHotkeyCapture);
+    $('hotkeyBtn').addEventListener('click', () => startHotkeyCapture('stop'));
+    $('startHotkeyBtn').addEventListener('click', () => startHotkeyCapture('start'));
     $('btnResetAll').addEventListener('click', resetAll);
     document.addEventListener('keydown', onHotkeyKeydown, true);
 
@@ -507,6 +535,7 @@
           ...DEFAULTS,
           ...c,
           hotkey: { ...DEFAULTS.hotkey, ...(c.hotkey || {}) },
+          startHotkey: { ...DEFAULTS.startHotkey, ...(c.startHotkey || {}) },
         };
         if (!Array.isArray(config.roi) || config.roi.length !== 4) config.roi = [0, 0, 1, 1];
       }

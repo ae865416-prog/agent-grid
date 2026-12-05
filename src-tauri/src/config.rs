@@ -25,6 +25,16 @@ impl Default for HotkeyDef {
 }
 
 impl HotkeyDef {
+    /// 「開始錄影」熱鍵的預設值，刻意跟停止熱鍵（F9）分開。
+    pub fn start_default() -> Self {
+        Self {
+            code: "F10".into(),
+            ctrl: false,
+            alt: false,
+            shift: false,
+        }
+    }
+
     /// 給 UI 顯示用，例如 `Ctrl+Shift+F9`
     pub fn label(&self) -> String {
         let mut parts: Vec<String> = Vec::new();
@@ -67,6 +77,8 @@ pub struct AppConfig {
     pub rec_format: String,
     /// 全域停止熱鍵（預設 F9）
     pub hotkey: HotkeyDef,
+    /// 全域「開始錄影」熱鍵（預設 F10）
+    pub start_hotkey: HotkeyDef,
     /// 錄製電腦系統聲音（WASAPI loopback，預設播放裝置）
     pub audio_system: bool,
     /// 錄製麥克風（預設錄音裝置）
@@ -115,6 +127,7 @@ impl Default for AppConfig {
             rec_resolution: "native".into(),
             rec_format: "mp4".into(),
             hotkey: HotkeyDef::default(),
+            start_hotkey: HotkeyDef::start_default(),
             audio_system: false,
             audio_mic: false,
 
@@ -166,6 +179,9 @@ impl AppConfig {
         }
         if self.hotkey.code.trim().is_empty() {
             self.hotkey = HotkeyDef::default();
+        }
+        if self.start_hotkey.code.trim().is_empty() {
+            self.start_hotkey = HotkeyDef::start_default();
         }
 
         // 舊欄位只當相容用，永遠跟兩個新開關保持同步（給舊版程式讀的）
@@ -312,9 +328,32 @@ mod tests {
         assert_eq!(k.label(), "Alt+R");
     }
 
+    /// 開始熱鍵預設 F10、不能跟停止熱鍵撞在一起，舊設定也要自動補上。
     #[test]
-    fn reset_keeps_window_position() {
-        let mut cfg = AppConfig {
+    fn start_hotkey_defaults_to_f10() {
+        let cfg = AppConfig::default();
+        assert_eq!(cfg.start_hotkey.code, "F10");
+        assert_ne!(cfg.start_hotkey, cfg.hotkey);
+
+        // 舊 config 完全沒有這個欄位
+        let legacy = parse(r#"{ "hotkey": { "code": "F8" } }"#);
+        assert_eq!(legacy.start_hotkey, HotkeyDef::start_default());
+        assert_eq!(legacy.hotkey.code, "F8");
+
+        // 手改 JSON 留空 → sanitize 補回預設
+        let mut broken = AppConfig {
+            start_hotkey: HotkeyDef {
+                code: "  ".into(),
+                ..HotkeyDef::start_default()
+            },
+            ..AppConfig::default()
+        };
+        broken.sanitize();
+        assert_eq!(broken.start_hotkey, HotkeyDef::start_default());
+    }
+
+    #[test]
+    fn reset_keeps_window_position() {        let mut cfg = AppConfig {
             fps: 5,
             output_dir: Some("D:\\out".into()),
             window_pos: Some([100, 200]),
