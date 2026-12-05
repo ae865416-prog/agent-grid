@@ -12,6 +12,12 @@ use crate::engine::font::{draw_text, text_width};
 
 /// 格與格之間、以及外框的深色邊距。
 pub const GAP: u32 = 16;
+/// 每一格縮圖上方額外預留的標題列高度（標籤畫在這裡，不壓到畫面任何像素）。
+pub const LABEL_HEIGHT: u32 = 24;
+/// 紅底標籤本身的高度。
+pub const TAG_HEIGHT: u32 = 18;
+/// 標題列純黑 #000000
+pub const TITLE_BG: Rgb<u8> = Rgb([0x00, 0x00, 0x00]);
 /// 深色底圖 #1C1C1E
 pub const BG: Rgb<u8> = Rgb([0x1C, 0x1C, 0x1E]);
 /// 標籤實心紅 #DC2626
@@ -52,11 +58,11 @@ pub fn cell_height(cell_w: u32, src_w: u32, src_h: u32) -> u32 {
     ((cell_w as u64 * src_h as u64) / src_w as u64).max(1) as u32
 }
 
-/// 整頁畫布尺寸（含外框邊距）。
+/// 整頁畫布尺寸（含外框邊距與每格上方的標題列）。
 pub fn page_size(cols: u32, rows: u32, cell_w: u32, cell_h: u32) -> (u32, u32) {
     (
         cols * cell_w + (cols + 1) * GAP,
-        rows * cell_h + (rows + 1) * GAP,
+        rows * (cell_h + LABEL_HEIGHT) + (rows + 1) * GAP,
     )
 }
 
@@ -128,27 +134,41 @@ pub fn compose_page(frames: &[PlacedFrame], cols: u32, rows: u32) -> RgbImage {
         let r = (i as u32) / cols;
         let c = (i as u32) % cols;
         let x = GAP + c * (cell_w + GAP);
-        let y = GAP + r * (cell_h + GAP);
+        let y = GAP + r * (cell_h + LABEL_HEIGHT + GAP);
+
+        // 標題列：整格寬的純黑條，標籤只畫在這裡，縮圖一個像素都不會被壓到
+        fill_rect(&mut canvas, x, y, cell_w, LABEL_HEIGHT, TITLE_BG);
 
         let scaled = if frame.image.width() == cell_w && frame.image.height() == cell_h {
             frame.image.clone()
         } else {
             imageops::resize(&frame.image, cell_w, cell_h, FilterType::Lanczos3)
         };
-        imageops::overlay(&mut canvas, &scaled, x as i64, y as i64);
+        imageops::overlay(&mut canvas, &scaled, x as i64, (y + LABEL_HEIGHT) as i64);
 
         let label = format!("#{} ({:.1}s)", frame.index, frame.time);
-        draw_tag(&mut canvas, x + 8, y + 8, &label);
+        let tag_y = y + (LABEL_HEIGHT - TAG_HEIGHT) / 2;
+        draw_tag(&mut canvas, x, tag_y, &label);
     }
 
     canvas
 }
 
-/// 紅底白字標籤。
+/// 填滿矩形（超出畫布的部分自動裁掉）。
+fn fill_rect(canvas: &mut RgbImage, x: u32, y: u32, w: u32, h: u32, color: Rgb<u8>) {
+    let (cw, ch) = canvas.dimensions();
+    for yy in y..(y + h).min(ch) {
+        for xx in x..(x + w).min(cw) {
+            canvas.put_pixel(xx, yy, color);
+        }
+    }
+}
+
+/// 紅底白字標籤（高度固定 `TAG_HEIGHT`）。
 fn draw_tag(canvas: &mut RgbImage, x: u32, y: u32, text: &str) {
     let scale: u32 = 2;
     let pad_x: u32 = 8;
-    let pad_y: u32 = 5;
+    let pad_y: u32 = (TAG_HEIGHT - 7 * scale) / 2;
     let tw = text_width(text, scale);
     let th = 7 * scale;
 
@@ -199,6 +219,28 @@ mod tests {
         assert_eq!(page_size(3, 4, 500, 300).0, 1564);
         // 4x4 / 4x5 → 4*380 + 5*16 = 1600
         assert_eq!(page_size(4, 5, 380, 214).0, 1600);
+        // 高度要多算每格上方的標題列
+        assert_eq!(page_size(3, 4, 500, 300).1, 4 * (300 + LABEL_HEIGHT) + 5 * GAP);
+    }
+
+    /// 標籤必須待在純黑標題列裡，縮圖的第一個像素不能被壓到。
+    #[test]
+    fn label_sits_in_black_strip_above_image() {
+        let mut img = solid(500, 300, [200, 100, 50]);
+        img.put_pixel(0, 0, Rgb([255, 255, 255]));
+        let frames = vec![PlacedFrame {
+            image: img,
+            time: 0.0,
+            index: 1,
+        }];
+        let page = compose_page(&frames, 3, 3);
+        assert_eq!(page.dimensions().1, 3 * (300 + LABEL_HEIGHT) + 4 * GAP);
+        // 標題列是純黑（挑一個不會被紅標籤蓋到的位置）
+        assert_eq!(page.get_pixel(GAP + 400, GAP + 5), &TITLE_BG);
+        // 縮圖左上角原封不動
+        assert_eq!(page.get_pixel(GAP, GAP + LABEL_HEIGHT), &Rgb([255, 255, 255]));
+        // 標籤本身是紅底
+        assert_eq!(page.get_pixel(GAP + 2, GAP + LABEL_HEIGHT / 2), &LABEL_BG);
     }
 
     #[test]
@@ -243,7 +285,7 @@ mod tests {
         // 3x3 只有 3 格，第二排以後應該是 #1C1C1E
         let (w, _h) = page.dimensions();
         let ch = cell_height(cell_width(3), 100, 50);
-        let y = GAP + ch + GAP + 5; // 第二排內部
+        let y = GAP + ch + LABEL_HEIGHT + GAP + 5; // 第二排內部（含標題列）
         assert_eq!(page.get_pixel(w / 2, y), &BG);
     }
 

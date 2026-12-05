@@ -217,6 +217,66 @@ pub fn start(path: PathBuf, fps: u32, size: (u32, u32), hevc: bool) -> Result<St
     })
 }
 
+/// 錄製單一應用程式視窗（WGC 鎖定該視窗，自動貼合它的解析度）。
+pub fn start_window(
+    hwnd: isize,
+    path: PathBuf,
+    fps: u32,
+    hevc: bool,
+) -> Result<StartedRecording> {
+    use windows_capture::window::Window;
+
+    let window = Window::from_raw_hwnd(hwnd as *mut std::ffi::c_void);
+    if !window.is_valid() {
+        return Err(anyhow!("這個視窗已經關閉或無法擷取"));
+    }
+    let w = window.width().unwrap_or(0).max(0) as u32;
+    let h = window.height().unwrap_or(0).max(0) as u32;
+    if w < 64 || h < 64 {
+        return Err(anyhow!("視窗太小（{w}x{h}），無法錄影"));
+    }
+    // H.264/H.265 都要求偶數邊長
+    let size = ((w / 2) * 2, (h / 2) * 2);
+
+    let encoder: SharedEncoder = Arc::new(Mutex::new(None));
+    let stop = Arc::new(AtomicBool::new(false));
+    let codec_used: SharedCodec = Arc::new(Mutex::new("h264".to_string()));
+
+    let flags = RecFlags {
+        width: size.0,
+        height: size.1,
+        fps,
+        path,
+        encoder: encoder.clone(),
+        stop: stop.clone(),
+        hevc,
+        codec_used: codec_used.clone(),
+    };
+
+    let settings = Settings::new(
+        window,
+        CursorCaptureSettings::WithCursor,
+        DrawBorderSettings::Default,
+        SecondaryWindowSettings::Default,
+        MinimumUpdateIntervalSettings::Default,
+        DirtyRegionSettings::Default,
+        ColorFormat::Rgba8,
+        flags,
+    );
+
+    let control = ScreenRecorder::start_free_threaded(settings)
+        .map_err(|e| anyhow!("啟動視窗擷取失敗：{e}"))?;
+
+    Ok(StartedRecording {
+        control,
+        encoder,
+        stop,
+        size,
+        codec_used,
+        hevc_requested: hevc,
+    })
+}
+
 /// 停止並完成檔案。呼叫後 mp4 一定可以播放。
 pub fn stop(rec: StartedRecording) -> Result<()> {
     rec.stop.store(true, Ordering::SeqCst);

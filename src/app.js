@@ -363,6 +363,7 @@
     $('btnCancel').disabled = !on;
     $('btnRecFull').disabled = on;
     $('btnRecArea').disabled = on;
+    $('btnRecWin').disabled = on;
     if (text) setStatus(text, on ? '' : undefined);
     if (!on) $('progressBar').style.width = '0%';
   }
@@ -461,6 +462,66 @@
     setStatus('錄影存檔位置已重設為預設（系統「影片」資料夾）');
   }
 
+  // ── 視窗錄影 ──────────────────────────────────────────────
+  let winPickerShownAt = 0;
+
+  function closeWindowPicker() {
+    $('winModal').hidden = true;
+  }
+
+  async function pickWindowToRecord() {
+    if (busy) return;
+    if (!invoke) return setStatus('此環境沒有 Tauri 後端', 'err');
+    try {
+      const list = await invoke('list_capture_windows');
+      renderWindowList(Array.isArray(list) ? list : []);
+      // 延遲一咪咪再顯示：避免「點按鈕的 mouseup」直接落在剛彈出的清單上誤選
+      winPickerShownAt = Date.now();
+      setTimeout(() => {
+        if (Date.now() - winPickerShownAt >= 120) $('winModal').hidden = false;
+      }, 130);
+    } catch (e) {
+      setStatus('列出視窗失敗：' + e, 'err');
+    }
+  }
+
+  function renderWindowList(list) {
+    const box = $('winList');
+    box.innerHTML = '';
+    if (!list.length) {
+      const empty = document.createElement('div');
+      empty.className = 'win-empty';
+      empty.textContent = '目前沒有可錄影的視窗';
+      box.appendChild(empty);
+      return;
+    }
+    for (const w of list) {
+      const item = document.createElement('div');
+      item.className = 'win-item';
+      const text = document.createElement('div');
+      text.style.minWidth = '0';
+      const title = document.createElement('div');
+      title.className = 'win-title';
+      title.textContent = w.title || '(無標題)';
+      const proc = document.createElement('div');
+      proc.className = 'win-proc';
+      proc.textContent = w.process || '';
+      text.appendChild(title);
+      if (w.process) text.appendChild(proc);
+      item.appendChild(text);
+      item.addEventListener('click', async () => {
+        closeWindowPicker();
+        setStatus('正在鎖定視窗錄影…');
+        try {
+          await invoke('start_window_recording', { hwnd: w.hwnd });
+        } catch (e) {
+          setStatus('視窗錄影失敗：' + e, 'err');
+        }
+      });
+      box.appendChild(item);
+    }
+  }
+
   // ── 初始化 ────────────────────────────────────────────────
   function bind() {
     ['recFps', 'recRes', 'recFormat', 'fps', 'grid', 'sensitivity'].forEach((id) =>
@@ -502,6 +563,11 @@
     $('btnResetRecDir').addEventListener('click', resetRecDir);
     $('btnRecFull').addEventListener('click', () => startRecording(false));
     $('btnRecArea').addEventListener('click', () => startRecording(true));
+    $('btnRecWin').addEventListener('click', pickWindowToRecord);
+    $('winCancel').addEventListener('click', closeWindowPicker);
+    $('winModal').addEventListener('click', (e) => {
+      if (e.target === $('winModal')) closeWindowPicker();
+    });
 
     $('hotkeyBtn').addEventListener('click', () => startHotkeyCapture('stop'));
     $('startHotkeyBtn').addEventListener('click', () => startHotkeyCapture('start'));

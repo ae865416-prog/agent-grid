@@ -72,6 +72,10 @@
             <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M4 8V6a2 2 0 0 1 2-2h2M16 4h2a2 2 0 0 1 2 2v2M20 16v2a2 2 0 0 1-2 2h-2M8 20H6a2 2 0 0 1-2-2v-2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
             框選區域錄影
           </button>
+          <button class="btn rec alt" id="btnRecWin">
+            <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><rect x="3" y="5" width="18" height="15" rx="2" fill="none" stroke="currentColor" stroke-width="2"/><path d="M3 9.5h18" stroke="currentColor" stroke-width="2"/><circle cx="6" cy="7.2" r="1" fill="currentColor"/></svg>
+            視窗錄影
+          </button>
           <span class="hotkey-group">
             <span class="hotkey-label">停止熱鍵</span>
             <button class="btn mini hotkey" id="hotkeyBtn" title="點一下，然後按下想用的鍵（Esc 取消）">F9</button>
@@ -171,6 +175,21 @@
       </div>
     </footer>
   </div>
+
+  <!-- 視窗錄影：選擇目標視窗 -->
+  <div class="modal" id="winModal" hidden>
+    <div class="modal-card">
+      <div class="modal-head">
+        <span>選擇要錄影的視窗</span>
+        <button class="btn ghost mini" id="winCancel">取消</button>
+      </div>
+      <div class="win-list" id="winList"></div>
+      <div class="modal-foot">
+        <span class="note">列出目前可見的應用程式視窗，選了就直接鎖定錄影</span>
+      </div>
+    </div>
+  </div>
+
   <script src="app.js"></script>
 </body>
 </html>

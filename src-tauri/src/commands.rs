@@ -699,98 +699,26 @@ fn start_audio(config: &AppConfig, raw_video: &std::path::Path) -> Option<crate:
     Some(mixer)
 }
 
-/// 區域：先開遮罩等使用者拉框
+/// 區域：先開遮罩等使用者拉框（遮罩是原生 Win32 視窗，見 `region_overlay`）
 fn start_area_flow(app: &AppHandle, config: &AppConfig) -> Result<(), String> {
     let _ = config;
-    show_region_overlay(app)?;
+    crate::region_overlay::show(app.clone())?;
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.minimize();
     }
     let _ = app.emit(
         "recording-state",
-        serde_json::json!({ "recording": false, "message": "拖曳框選要錄製的區域（Esc 取消）" }),
+        serde_json::json!({ "recording": false, "message": "拖曳框選要錄製的區域（Esc / 右鍵取消）" }),
     );
     Ok(())
 }
 
-pub(crate) fn show_region_overlay(app: &AppHandle) -> Result<(), String> {
-    if let Some(w) = app.get_webview_window("region") {
-        let _ = w.close();
-    }
-    let (sw, sh) = recorder::display_size();
-    let scale = app
-        .get_webview_window("main")
-        .and_then(|w| w.scale_factor().ok())
-        .unwrap_or(1.0);
-    util::trace(&format!(
-        "[region] screen={sw}x{sh} scale={scale} -> logical {}x{}",
-        sw as f64 / scale,
-        sh as f64 / scale
-    ));
-
-    match tauri::WebviewWindowBuilder::new(
-        app,
-        "region",
-        tauri::WebviewUrl::App("region.html".into()),
-    )
-    .title("框選錄影區域")
-    .inner_size(sw as f64 / scale, sh as f64 / scale)
-    .position(0.0, 0.0)
-    .decorations(false)
-    .transparent(true)
-    .always_on_top(true)
-    .skip_taskbar(true)
-    .resizable(false)
-    .shadow(false)
-    .focused(true)
-    .build()
-    {
-        Ok(_) => {
-            util::trace("[region] overlay built ok");
-            Ok(())
-        }
-        Err(e) => {
-            util::trace(&format!("[region] build err: {e}"));
-            Err(format!("開不了框選遮罩：{e}"))
-        }
-    }
-}
-
-/// 遮罩拉完框 → 真的開始錄那個範圍
-#[tauri::command]
-pub fn apply_region(app: AppHandle, rect: serde_json::Value) -> Result<(), String> {
-    util::trace(&format!("[region] apply_region rect={rect}"));
-    let get = |k: &str| rect.get(k).and_then(|v| v.as_i64()).unwrap_or(0) as i32;
-    let (x, y, w, h) = (get("x"), get("y"), get("w"), get("h"));
-    let region = ffmpeg_rec::Region::normalize(x, y, w, h)
+pub(crate) fn start_area_recording(
+    app: AppHandle,
+    rect: (i32, i32, i32, i32),
+) -> Result<(), String> {
+    let region = ffmpeg_rec::Region::normalize(rect.0, rect.1, rect.2, rect.3)
         .ok_or_else(|| "選取範圍太小（至少 32x32）".to_string())?;
-
-    // 一樣不能在 IPC 執行緒做（視窗 + ffmpeg 啟動）
-    let handle = app.clone();
-    std::thread::spawn(move || {
-        if let Some(win) = handle.get_webview_window("region") {
-            let _ = win.close();
-        }
-        // 等遮罩真的消失，免得被錄進去
-        std::thread::sleep(std::time::Duration::from_millis(200));
-
-        if let Err(e) = start_area_recording(handle.clone(), region) {
-            util::trace(&format!("[area] failed: {e}"));
-            close_recbar(&handle);
-            if let Some(w) = handle.get_webview_window("main") {
-                let _ = w.unminimize();
-            }
-            let _ = handle.emit(
-                "recording-state",
-                serde_json::json!({ "recording": false, "message": e }),
-            );
-        }
-    });
-
-    Ok(())
-}
-
-pub(crate) fn start_area_recording(app: AppHandle, region: ffmpeg_rec::Region) -> Result<(), String> {
     util::trace(&format!(
         "[area] start region={}x{} at {},{}",
         region.w, region.h, region.x, region.y
@@ -872,13 +800,124 @@ pub(crate) fn start_area_recording(app: AppHandle, region: ffmpeg_rec::Region) -
     Ok(())
 }
 
+/// 可錄影的視窗清單（標題 + 程序名）。
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CaptureWindowInfo {
+    pub hwnd: i64,
+    pub title: String,
+    pub process: String,
+}
+
 #[tauri::command]
-pub fn cancel_region(app: AppHandle) -> Result<(), String> {
+pub fn list_capture_windows() -> Vec<CaptureWindowInfo> {
+    use windows_capture::window::Window;
+    let mut out = Vec::new();
+    if let Ok(list) = Window::enumerate() {
+        for w in list {
+            if !w.is_valid() {
+                continue;
+            }
+            let title = w.title().unwrap_or_default().trim().to_string();
+            if title.is_empty() {
+                continue;
+            }
+            let process = w.process_name().unwrap_or_default();
+            // 自己（AgentGrid）不要列進去，不然會錄到自己
+            if process.eq_ignore_ascii_case("agent-grid.exe") {
+                continue;
+            }
+            // 太小的視窗（小工具、提示條）錄出來沒意義，也不給選
+            let (ww, hh) = (w.width().unwrap_or(0), w.height().unwrap_or(0));
+            if ww < 64 || hh < 64 {
+                continue;
+            }
+            out.push(CaptureWindowInfo {
+                hwnd: w.as_raw_hwnd() as isize as i64,
+                title,
+                process,
+            });
+        }
+    }
+    out
+}
+
+#[tauri::command]
+pub fn start_window_recording(app: AppHandle, hwnd: i64) -> Result<(), String> {
+    let config = app.state::<AppState>().config.lock().clone();
     let handle = app.clone();
     std::thread::spawn(move || {
-        if let Some(w) = handle.get_webview_window("region") {
-            let _ = w.close();
+        if let Err(e) = start_window_inner(&handle, hwnd as isize, &config) {
+            util::trace(&format!("[window] failed: {e}"));
+            close_recbar(&handle);
+            let _ = handle.emit(
+                "recording-state",
+                serde_json::json!({ "recording": false, "message": e }),
+            );
         }
+    });
+    Ok(())
+}
+
+/// 鎖定單一視窗錄影：WGC 直接抓那個視窗，尺寸自動貼合。
+fn start_window_inner(
+    app: &AppHandle,
+    hwnd: isize,
+    config: &AppConfig,
+) -> Result<(), String> {
+    if app.state::<AppState>().recorder.lock().is_some() {
+        return Err("已經在錄影了".into());
+    }
+
+    let dir = recording_dir(config);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("建立錄影資料夾失敗：{e}"))?;
+    let stamp = chrono::Local::now().format("%Y%m%d_%H%M%S").to_string();
+    let raw = dir.join(recorder::recording_filename(&stamp, "mp4"));
+
+    show_recbar(app)?;
+
+    let hevc = config.rec_format == "mp4hevc";
+    let started = recorder::start_window(hwnd, raw.clone(), config.rec_fps, hevc)
+        .map_err(|e| e.to_string())?;
+    util::trace(&format!(
+        "[window] wgc started {}x{} (要求 HEVC = {hevc})",
+        started.size.0, started.size.1
+    ));
+
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.minimize();
+    }
+
+    let audio = start_audio(config, &raw);
+    let audio_note = audio
+        .as_ref()
+        .map(|a| a.notes.join("；"))
+        .filter(|s| !s.is_empty());
+
+    *app.state::<AppState>().recorder.lock() = Some(crate::RecordingSession {
+        rec: crate::ActiveRec::Window(started),
+        raw_path: raw,
+        format: config.rec_format.clone(),
+        started_at: std::time::Instant::now(),
+        is_area: false,
+        audio,
+    });
+
+    let mut message = "錄影中（單一視窗）· 熱鍵停止".to_string();
+    if let Some(n) = &audio_note {
+        message.push_str(&format!("（{n}）"));
+    }
+    let _ = app.emit(
+        "recording-state",
+        serde_json::json!({ "recording": true, "fps": config.rec_fps, "message": message }),
+    );
+    Ok(())
+}
+
+#[tauri::command]
+pub fn cancel_region(app: AppHandle) -> Result<(), String> {    crate::region_overlay::close();
+    let handle = app.clone();
+    std::thread::spawn(move || {
         if let Some(w) = handle.get_webview_window("main") {
             let _ = w.unminimize();
         }
@@ -972,6 +1011,12 @@ fn finish_recording(
                 .then(|| "找不到可用的 HEVC 編碼器，已改用 H.264".to_string());
             r.stop()?;
             note
+        }
+        crate::ActiveRec::Window(r) => {
+            let used = r.codec_used.lock().clone();
+            let requested = r.hevc_requested;
+            recorder::stop(r)?;
+            (requested && used != "hevc").then(|| "系統缺少 HEVC 編碼器，已改用 H.264".to_string())
         }
     };
     if let Some(n) = downgrade_note {

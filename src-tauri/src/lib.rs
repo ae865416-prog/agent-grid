@@ -4,6 +4,7 @@ mod config;
 mod engine;
 mod ffmpeg_rec;
 mod recorder;
+mod region_overlay;
 mod util;
 
 pub use util::VideoPicked;
@@ -19,6 +20,8 @@ use util::trace;
 pub enum ActiveRec {
     Full(recorder::StartedRecording),
     Area(ffmpeg_rec::FfmpegRecorder),
+    /// 鎖定單一應用程式視窗（WGC）
+    Window(recorder::StartedRecording),
 }
 
 pub struct RecordingSession {
@@ -328,8 +331,9 @@ pub fn run() {
             commands::pick_roi,
             commands::start_convert,
             commands::start_recording,
+            commands::start_window_recording,
+            commands::list_capture_windows,
             commands::stop_recording,
-            commands::apply_region,
             commands::cancel_region,
             commands::get_roi_context,
             commands::apply_roi,
@@ -389,7 +393,7 @@ pub fn run() {
                 std::thread::spawn(move || {
                     std::thread::sleep(std::time::Duration::from_millis(1800));
                     if std::env::var("AGENTGRID_TEST_OVERLAY").is_ok() {
-                        let _ = commands::show_region_overlay(&handle);
+                        let _ = region_overlay::show(handle.clone());
                     }
                     if std::env::var("AGENTGRID_TEST_RECBAR").is_ok() {
                         let _ = commands::show_recbar(&handle);
@@ -415,12 +419,7 @@ pub fn run() {
                         let h = handle.clone();
                         let secs: u64 = secs.parse().unwrap_or(3);
                         std::thread::spawn(move || {
-                            let Some(region) = ffmpeg_rec::Region::normalize(200, 200, 640, 480)
-                            else {
-                                trace("[test] bad test region");
-                                return;
-                            };
-                            if let Err(e) = commands::start_area_recording(h.clone(), region) {
+                            if let Err(e) = commands::start_area_recording(h.clone(), (200, 200, 640, 480)) {
                                 trace(&format!("[test] area start err {e}"));
                                 return;
                             }
