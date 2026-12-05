@@ -1,12 +1,12 @@
 # AgentGrid — 螢幕錄影 ➔ AI 網格大圖
 
-Windows 桌面小工具：螢幕錄影 / 讀取既有影片 ➔ 抽幀 ➔ 過濾靜止畫面 ➔ 依實戰參數拼成
+**v1.0.0**｜Windows 桌面小工具：螢幕錄影 / 讀取既有影片 ➔ 抽幀 ➔ 過濾靜止畫面 ➔ 依實戰參數拼成
 AI 視覺模型看得清楚的網格大圖（單張寬度鎖在 1500~1600px）。
 
 - 技術棧：Rust + Tauri 2（無打包器，前端純 HTML/CSS/JS）
-- 目標產物：單一 `.exe`（NSIS 安裝檔 / 免安裝 exe）
+- 目標產物：單一免安裝 `.exe`（約 39.7MB）
 
-## 目前進度（第一步：骨架 + 介面）
+## 目前進度（v1.0.0 完成）
 
 | 項目 | 狀態 |
 | --- | --- |
@@ -16,18 +16,22 @@ AI 視覺模型看得清楚的網格大圖（單張寬度鎖在 1500~1600px）�
 | 參數全部永久記憶（`%APPDATA%\AgentGrid\config.json`，變更即寫、重開即載） | ✅ |
 | 視窗位置記憶（拖到哪、下次開就在哪；位置失效才回置中） | ✅ |
 | 選檔 / 輸出目錄對話框記住上次資料夾 | ✅ |
-| 停止熱鍵可自訂（預設 F9，支援 Ctrl/Alt/Shift 組合） | ✅ |
+| 停止／開始兩顆全域熱鍵可自訂（預設 F9 / F10，支援 Ctrl/Alt/Shift 組合） | ✅ |
 | 還原預設設定按鈕（保留視窗位置） | ✅ |
 | 選檔 / 拖放 / 指定目錄 / 開啟輸出資料夾 | ✅ |
-| 抽幀後拼圖核心：過濾、ROI 裁切、3/4 欄動態格寬、分頁命名、紅底白字標籤 | ✅（含單元測試） |
+| 抽幀後拼圖核心：過濾、ROI 裁切、2/3/4 欄動態格寬、分頁命名、紅底白字標籤 | ✅（含單元測試） |
 | 影片解碼引擎（內嵌 ffmpeg，mp4/mov/mkv/avi/webm 全吃） | ✅ |
-| 完整轉換流程（解碼→過濾→拼圖→JPEG→開資料夾）＋進度事件＋取消 | ✅ |
-| 螢幕錄影（WGC 擷取含游標 + Media Foundation H.264 硬編碼） | ✅ 全螢幕 |
+| 完整轉換流程（解碼→過濾→拼圖→輸出→開資料夾）＋進度事件＋取消 | ✅ |
+| 圖組輸出格式 JPG（品質 92）/ PNG（無損） | ✅ |
+| 縮圖一律 Lanczos3（細字縮小後仍保清晰） | ✅ |
+| 排版 2x3 (6格) 大格模式（單格 750px、總寬 1548px） | ✅ |
+| 螢幕錄影（WGC 擷取含游標 + Media Foundation H.264/HEVC 硬編碼） | ✅ 全螢幕 |
 | 框選區域錄影（半透明遮罩拖曳 → ffmpeg gdigrab 只錄選取範圍） | ✅ |
+| 單一視窗錄影（滑鼠懸停吸附、點擊鎖定、顯示標題與尺寸） | ✅ |
 | 錄影控制條（秒數 / 停止）、全域熱鍵、主視窗自動最小化、錄完自動載入 | ✅ |
-| 錄影格式 mp4 / mkv（remux）/ webm（VP9 重編碼） | ✅ |
+| 錄影格式 mp4 / mp4(H.265) / mkv（remux）/ webm（VP9 重編碼） | ✅ |
 | 影片第一幀 ROI 框選視窗（拖紅框、百分比座標、套用回寫） | ✅ |
-| 單一 exe 打包（`tauri build --no-bundle`） | ✅ 約 39.5MB |
+| 單一 exe 打包（`tauri build --no-bundle`） | ✅ 約 39.7MB |
 
 ## 目錄結構
 
@@ -36,28 +40,38 @@ agent-grid/
 ├─ src/                       前端（Tauri frontendDist 直接指這裡）
 │  ├─ index.html
 │  ├─ styles.css              深色主題、卡片、按鈕、核取方塊
-│  └─ app.js                  設定讀寫、拖放、IPC 綁定
+│  ├─ app.js                  設定讀寫、拖放、IPC 綁定
+│  ├─ recbar.html/.js/.css    置頂錄影控制條（秒數／停止）
+│  └─ roi.html/.js/.css       ROI 框選視窗
 ├─ src-tauri/
-│  ├─ tauri.conf.json         視窗 780x860 邏輯、不可縮放/最大化
+│  ├─ tauri.conf.json         視窗 780x920 邏輯、不可縮放/最大化
 │  ├─ capabilities/           權限（dialog / opener / global-shortcut）
+│  ├─ binaries/               內嵌 ffmpeg（不進版控）
 │  └─ src/
-│     ├─ lib.rs               啟動、DPI 宣告、視窗置中、F9 熱鍵
+│     ├─ lib.rs               啟動、DPI 宣告、視窗定位、全域熱鍵
 │     ├─ config.rs            AppConfig + JSON 持久化（tmp→rename 防斷電）
-│     ├─ commands.rs          IPC：get/save_config、pick_video、open_output_dir...
+│     ├─ commands.rs          IPC：設定、選檔、錄影、轉換、ROI
+│     ├─ recorder.rs          WGC 螢幕／單一視窗擷取 + MF 硬體編碼
+│     ├─ ffmpeg_rec.rs        區域錄影（gdigrab）與容器轉換
+│     ├─ audio.rs             系統聲／麥克風混音
+│     ├─ region_overlay.rs    原生 GDI 遮罩：框選區域 + 滑鼠懸停選視窗
 │     ├─ util.rs              輸出路徑解析、檔案總管開啟、選檔對話框
 │     └─ engine/
-│        ├─ compose.rs        核心：灰階差異過濾、ROI 裁切、網格拼圖
+│        ├─ compose.rs        核心：灰階差異過濾、ROI 裁切、網格拼圖、JPG/PNG
+│        ├─ decode.rs         ffmpeg 抽幀 + Lanczos3 縮圖
 │        └─ font.rs           5x7 點陣字型（標籤用，不背字型檔）
 └─ artifacts/                 開發期截圖與樣張（不進版控）
 ```
 
 ## 關鍵參數（已照規格實作）
 
-- 單格寬度：**3 欄 = 500px**（總寬 3×500+4×16 = 1564）、**4 欄 = 380px**（4×380+5×16 = 1600）
-- 邊距 **16px `#1C1C1E`**、標籤 **`#DC2626` 紅底白字**、JPEG 品質 **85**
+- 單格寬度：**2 欄 = 750px**（總寬 2×750+3×16 = 1548）、**3 欄 = 500px**（1564）、**4 欄 = 380px**（1600）
+- 邊距 **16px `#1C1C1E`**、標籤 **`#DC2626` 紅底白字**
+- 輸出格式：**JPG 品質 92**（預設，檔小且文字無明顯壓縮毛邊）或 **PNG 無損**（細字最銳利）
+- 縮圖濾鏡：**`FilterType::Lanczos3`**（全專案共用 `compose::RESIZE_FILTER`）
 - 靜止畫面判定：相鄰幀「單像素灰階差 > 8 的像素佔比」> 靈敏度（預設 0.1%）
 - 流程順序：**先 ROI 裁切 → 再算灰階差異 → 再拼貼**（避免空白區干擾判定）
-- 超過單頁格數自動分頁：`{影片名}_grid_01.jpg`
+- 超過單頁格數自動分頁：`{影片名}_grid_01.jpg` / `.png`
 
 ## Rust Crates
 
@@ -119,7 +133,7 @@ agent-grid/
 node node_modules/@tauri-apps/cli/tauri.js build --no-bundle
 ```
 
-產出：`src-tauri/target/release/agent-grid.exe`（單一檔案，約 **39.5MB**）
+產出：`src-tauri/target/release/agent-grid.exe`（單一檔案，約 **39.7MB**）
 第一次啟動會把內嵌的 ffmpeg 解壓到 `%LOCALAPPDATA%\AgentGrid\bin\ffmpeg.exe`（約 105MB）。
 
 ## 開發指令
@@ -127,8 +141,9 @@ node node_modules/@tauri-apps/cli/tauri.js build --no-bundle
 ```powershell
 cd src-tauri
 cargo run            # 開發啟動
-cargo test --lib     # 拼圖演算法單元測試
+cargo test --lib     # 單元測試（37 個）
 cargo test --lib render_sample_grid -- --ignored   # 產出合成樣張
+cargo test --lib render_sample_2x3_formats -- --ignored   # 產出 2x3 JPG/PNG 樣張
 cargo test --lib convert_sample_video -- --ignored --nocapture  # 用專案內測試影片跑完整管線
 pnpm tauri build     # 打包（NSIS）
 ```

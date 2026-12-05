@@ -1,6 +1,6 @@
 [package]
 name = "agent-grid"
-version = "0.1.0"
+version = "1.0.0"
 description = "螢幕錄影 ➔ AI 視覺分析專用網格圖組工具"
 authors = ["icyfirer"]
 edition = "2021"
