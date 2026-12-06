@@ -123,14 +123,22 @@ pub fn crop_roi(img: &RgbImage, roi: [f64; 4]) -> RgbImage {
     imageops::crop_imm(img, px0, py0, px1 - px0, py1 - py0).to_image()
 }
 
-/// 把一頁畫格畫成網格大圖。`start_index` 是這頁第一格的全域編號。
-pub fn compose_page(frames: &[PlacedFrame], cols: u32, rows: u32) -> RgbImage {
+/// 把一頁畫格畫成網格大圖。
+///
+/// `native` 為 true 時**完全跳過 resize**：單格直接用原圖的 1:1 像素尺寸，
+/// Agent 之後裁切或放大都是原生畫質，不會先被縮一次糊掉。
+/// 代價是整頁畫布與輸出檔會大非常多（4K × 3 欄 ≈ 11584 寬），由呼叫端決定要不要用。
+pub fn compose_page(frames: &[PlacedFrame], cols: u32, rows: u32, native: bool) -> RgbImage {
     let (src_w, src_h) = frames
         .first()
         .map(|f| f.image.dimensions())
         .unwrap_or((1, 1));
-    let cell_w = cell_width(cols);
-    let cell_h = cell_height(cell_w, src_w, src_h);
+    let (cell_w, cell_h) = if native {
+        (src_w.max(1), src_h.max(1))
+    } else {
+        let w = cell_width(cols);
+        (w, cell_height(w, src_w, src_h))
+    };
     let (pw, ph) = page_size(cols, rows, cell_w, cell_h);
 
     let mut canvas = RgbImage::from_pixel(pw, ph, BG);
@@ -144,12 +152,15 @@ pub fn compose_page(frames: &[PlacedFrame], cols: u32, rows: u32) -> RgbImage {
         // 標題列：整格寬的純黑條，標籤只畫在這裡，縮圖一個像素都不會被壓到
         fill_rect(&mut canvas, x, y, cell_w, LABEL_HEIGHT, TITLE_BG);
 
-        let scaled = if frame.image.width() == cell_w && frame.image.height() == cell_h {
-            frame.image.clone()
+        // 尺寸剛好吻合就直接疊上去，不要 clone：原生模式一張 4K 是 23MB，
+        // 整頁 20 格每格都 clone 一次會多爆近 500MB（見 HANDOFF 7.5）。
+        let ty = (y + LABEL_HEIGHT) as i64;
+        if frame.image.width() == cell_w && frame.image.height() == cell_h {
+            imageops::overlay(&mut canvas, &frame.image, x as i64, ty);
         } else {
-            imageops::resize(&frame.image, cell_w, cell_h, RESIZE_FILTER)
-        };
-        imageops::overlay(&mut canvas, &scaled, x as i64, (y + LABEL_HEIGHT) as i64);
+            let scaled = imageops::resize(&frame.image, cell_w, cell_h, RESIZE_FILTER);
+            imageops::overlay(&mut canvas, &scaled, x as i64, ty);
+        }
 
         let label = format!("#{} ({:.1}s)", frame.index, frame.time);
         let tag_y = y + (LABEL_HEIGHT - TAG_HEIGHT) / 2;
@@ -200,6 +211,14 @@ pub fn page_filename(stem: &str, page: usize, png: bool) -> String {
     } else {
         format!("{stem}_grid_{:02}.jpg", page)
     }
+}
+
+/// 單幀原圖檔名（`raw_frames/001.png`）。
+///
+/// 編號跟圖上的 `#N` 標籤、`PlacedFrame.index` 同一個全域流水號，
+/// Agent 看到大圖上的 `#12` 就直接去讀 `012.png`，不用再從大圖裁。
+pub fn raw_frame_name(index: usize) -> String {
+    format!("{index:03}.png")
 }
 
 /// 以 JPEG 品質 92 存檔。
@@ -276,7 +295,7 @@ mod tests {
             time: 0.0,
             index: 1,
         }];
-        let page = compose_page(&frames, 3, 3);
+        let page = compose_page(&frames, 3, 3, false);
         assert_eq!(page.dimensions().1, 3 * (300 + LABEL_HEIGHT) + 4 * GAP);
         // 標題列是純黑（挑一個不會被紅標籤蓋到的位置）
         assert_eq!(page.get_pixel(GAP + 400, GAP + 5), &TITLE_BG);
@@ -308,6 +327,39 @@ mod tests {
         assert!(!should_keep(&a, &b, 0.1));
     }
 
+    /// 原生 100% 拼貼：單格必須維持原圖 1:1 像素，不能被縮成 380/500/750px。
+    /// 這是整條功能的核心承諾，Agent 之後裁切放大才不會糊。
+    #[test]
+    fn native_paste_keeps_source_pixel_size() {
+        let frames: Vec<PlacedFrame> = (0..2)
+            .map(|i| {
+                let mut img = solid(320, 180, [30, 40, 50]);
+                img.put_pixel(5, 5, Rgb([250, 240, 230]));
+                PlacedFrame {
+                    image: img,
+                    time: i as f64,
+                    index: i + 1,
+                }
+            })
+            .collect();
+
+        let page = compose_page(&frames, 3, 4, true);
+        // 3 欄、單格 320px 原寬 → 3*320 + 4*16 = 1024
+        assert_eq!(page.width(), 3 * 320 + 4 * GAP);
+        // 4 列、單格 (180 + 標題列) → 4*(180+24) + 5*16 = 896
+        assert_eq!(page.height(), 4 * (180 + LABEL_HEIGHT) + 5 * GAP);
+
+        // 原圖 (5,5) 那個亮點必須原封不動出現在第一格的 (5,5)，證明沒被 resize 過
+        assert_eq!(
+            page.get_pixel(GAP + 5, GAP + LABEL_HEIGHT + 5),
+            &Rgb([250, 240, 230])
+        );
+
+        // 沒勾原生時維持老行為：單格 500px、整頁 1564 寬
+        let small = compose_page(&frames, 3, 4, false);
+        assert_eq!(small.width(), 1564);
+    }
+
     #[test]
     fn crop_roi_uses_relative_coords() {
         let img = solid(200, 100, [1, 2, 3]);
@@ -324,7 +376,7 @@ mod tests {
                 index: i + 1,
             })
             .collect();
-        let page = compose_page(&frames, 3, 3);
+        let page = compose_page(&frames, 3, 3, false);
         // 3x3 只有 3 格，第二排以後應該是 #1C1C1E
         let (w, _h) = page.dimensions();
         let ch = cell_height(cell_width(3), 100, 50);
@@ -371,7 +423,7 @@ mod tests {
             })
             .collect();
 
-        let page = compose_page(&frames, 3, 4);
+        let page = compose_page(&frames, 3, 4, false);
         std::fs::create_dir_all("../artifacts").ok();
         page.save("../artifacts/sample_grid_3x4.jpg").expect("存檔失敗");
         assert_eq!(page.width(), 1564);

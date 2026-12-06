@@ -431,10 +431,13 @@ pub fn start_convert(
                         .collect::<Vec<_>>(),
                 })
             }
-            Err(e) => serde_json::json!({
-                "ok": false,
-                "message": e.to_string(),
-            }),
+            Err(e) => {
+                util::trace(&format!("[convert] 失敗：{e:#}"));
+                serde_json::json!({
+                    "ok": false,
+                    "message": e.to_string(),
+                })
+            }
         };
         let _ = app.emit("convert-done", payload);
     });
@@ -470,9 +473,17 @@ fn run_convert(
         ),
     );
 
-    let frames = decode::extract(&exe, video, &meta, cfg, cancel, |p| {
+    let raw_dir = prepare_raw_frames(cfg, out_dir)?;
+
+    let frames = decode::extract(&exe, video, &meta, cfg, raw_dir.as_deref(), cancel, |p, kept| {
         let percent = 8.0 + p * 72.0;
-        progress(percent, "解碼抽幀中...");
+        // 帶上已保留幀數，長片抽幾百幀時才不會看起來像卡死
+        let msg = if cfg.export_raw_frames {
+            format!("輸出單幀 {kept} 張...")
+        } else {
+            format!("解碼抽幀中... 已保留 {kept} 幀")
+        };
+        progress(percent, &msg);
     })?;
 
     if frames.is_empty() {
@@ -494,7 +505,7 @@ fn run_convert(
         if cancel.load(Ordering::SeqCst) {
             anyhow::bail!("已取消");
         }
-        let page = compose::compose_page(chunk, cols, rows);
+        let page = compose::compose_page(chunk, cols, rows, cfg.native_paste);
         let path = out_dir.join(compose::page_filename(&stem, i + 1, png));
         compose::save_page(&page, &path, png)?;
         written.push(path);
@@ -503,8 +514,41 @@ fn run_convert(
         progress(percent, &format!("輸出 {fmt_label} {}/{}...", i + 1, total_pages));
     }
 
-    progress(100.0, "完成");
+    let done = if cfg.export_raw_frames {
+        format!("完成 · 原生單幀 {} 張", frames.len())
+    } else if cfg.native_paste {
+        "完成 · 100% 原生拼貼".to_string()
+    } else {
+        "完成".to_string()
+    };
+    progress(100.0, &done);
     Ok(written)
+}
+
+/// 勾了「匯出原生單幀」才建 `raw_frames/`。
+///
+/// 每次轉換前先清掉舊的 png：上次 50 張、這次只剩 12 張的話，
+/// 013~050.png 會留在原地，Agent 看到 `#13` 就會讀到上一支影片的畫面。
+fn prepare_raw_frames(
+    cfg: &AppConfig,
+    out_dir: &std::path::Path,
+) -> anyhow::Result<Option<PathBuf>> {
+    if !cfg.export_raw_frames {
+        return Ok(None);
+    }
+    let dir = out_dir.join("raw_frames");
+    std::fs::create_dir_all(&dir)?;
+    for entry in std::fs::read_dir(&dir)? {
+        let path = entry?.path();
+        let is_png = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("png"));
+        if is_png {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+    Ok(Some(dir))
 }
 
 // ── 螢幕錄影 ──────────────────────────────────────────────

@@ -95,6 +95,12 @@ pub struct AppConfig {
     /// 百分比：0.05 / 0.1 / 0.5 / 1.5（單像素灰階色差 > 8 的像素佔比）
     pub sensitivity: f64,
 
+    // ── 原生畫質輸出（預設都關，維持 v1.0.0 行為）──
+    /// 保持原生 100% 解析度拼貼：跳過 resize，單格 1:1 原始像素
+    pub native_paste: bool,
+    /// 另外把每一幀原圖單獨匯出到 `raw_frames/`（給 Agent 放大調閱用）
+    pub export_raw_frames: bool,
+
     // ── 自動化 ──
     /// 舊版單一開關。只為了讓舊 `config.json` 平滑升級：
     /// 寫檔時會同步成另外兩個的 OR，新版程式不再讀它。
@@ -138,6 +144,8 @@ impl Default for AppConfig {
             grid_format: "jpg".into(),
             smart_filter: true,
             sensitivity: 0.1,
+            native_paste: false,
+            export_raw_frames: false,
 
             auto_convert: true,
             auto_convert_file: true,
@@ -243,8 +251,11 @@ impl AppConfig {
     }
 
     /// 輸出格式是不是 PNG（否則一律走 JPEG 92）。
+    ///
+    /// 原生 100% 拼貼會強制 PNG：既然都特意保留 1:1 原始像素了，
+    /// 最後再讓 JPEG 咬一次細字邊緣就白費工。
     pub fn wants_png(&self) -> bool {
-        self.grid_format == "png"
+        self.grid_format == "png" || self.native_paste
     }
 }
 
@@ -439,6 +450,30 @@ mod tests {
         };
         junk.sanitize();
         assert_eq!(junk.grid_format, "jpg");
+    }
+
+    /// 原生 100% 拼貼一律無損 PNG：不讓 JPEG 再咬一次細字邊緣。
+    #[test]
+    fn natives_paste_forces_png() {
+        let plain = AppConfig::default();
+        assert!(!plain.native_paste);
+        assert!(!plain.export_raw_frames);
+
+        let native = AppConfig {
+            grid_format: "jpg".into(),
+            native_paste: true,
+            ..AppConfig::default()
+        };
+        assert!(native.wants_png(), "勾原生拼貼就該強制 PNG");
+    }
+
+    /// 舊 config.json 沒有這兩個欄位 → 一律 false，維持 v1.0.0 行為。
+    #[test]
+    fn legacy_json_without_native_flags_keeps_old_behavior() {
+        let cfg = parse(r#"{ "grid": "3x4", "smartFilter": true }"#);
+        assert!(!cfg.native_paste);
+        assert!(!cfg.export_raw_frames);
+        assert!(!cfg.wants_png());
     }
 
     #[test]

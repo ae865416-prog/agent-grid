@@ -195,6 +195,15 @@ html, body {
   text-overflow: ellipsis;
 }
 
+/* 原生畫質勾選的小字提示：勾了才出現，要能換行（.note 是 nowrap，不能重用） */
+.native-note {
+  margin: 10px 1px 0;
+  color: var(--faint);
+  font-size: 12px;
+  line-height: 1.65;
+}
+.native-note[hidden] { display: none; }
+
 /* ── 下拉選單 ─────────────────────────────────────────────── */
 .sel {
   appearance: none;

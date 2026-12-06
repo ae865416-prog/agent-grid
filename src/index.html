@@ -143,6 +143,12 @@
           <button class="btn mini" id="btnPickRoi" disabled>框選範圍...</button>
           <span class="roi-coord" id="roiCoord">x 0.0%~100.0%　y 0.0%~100.0%</span>
         </div>
+
+        <div class="row inline wrap">
+          <label class="chk"><input type="checkbox" id="nativePaste"><span class="box"></span>保持原生 100% 解析度拼貼（不縮小單格）</label>
+          <label class="chk"><input type="checkbox" id="exportRawFrames"><span class="box"></span>同時匯出原生畫質單幀</label>
+        </div>
+        <p class="native-note" id="nativeNote" hidden></p>
       </section>
 
       <!-- 儲存位置 -->

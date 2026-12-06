@@ -17,7 +17,8 @@ use image::{imageops, RgbImage};
 
 use crate::config::AppConfig;
 use crate::engine::compose::{
-    cell_height, cell_width, crop_roi, should_keep, PlacedFrame, RESIZE_FILTER,
+    cell_height, cell_width, crop_roi, raw_frame_name, save_png, should_keep, PlacedFrame,
+    RESIZE_FILTER,
 };
 
 #[cfg(windows)]
@@ -112,18 +113,30 @@ fn parse_duration(text: &str) -> Option<f64> {
     Some(h * 3600.0 + m * 60.0 + s)
 }
 
-/// 抽幀 + 過濾 + 縮圖，回傳可直接拼貼的畫格。
-/// `progress` 收 0.0~1.0。
+/// 原生 100% 模式最多保留幾幀（安全保護上限，見 HANDOFF 7.5 路線二）。
+///
+/// 記憶體是硬帳：4K 一幀 3840×2160×3 ≈ 23.7MB，120 幀就要 2.8GB，
+/// 還沒算整頁畫布。與其讓它默默吃到 14GB 把整台電腦拖垮，
+/// 不如在這裡就停手，把實際尺寸跟估算用量講清楚。
+pub const NATIVE_MAX_FRAMES: usize = 120;
+
+/// 抽幀 + 過濾 + 縮圖（或保留原圖），回傳可直接拼貼的畫格。
+///
+/// `progress` 收 (0.0~1.0, 目前已保留幀數)，第二個值讓 UI 能顯示
+/// 「已保留 N 幀」，幾百張的長片才不會看起來像卡死。
+/// `raw_dir` 有值時，每一張保留的幀都會先以 **原圖** 存成 `raw_frames/NNN.png`。
 pub fn extract(
     exe: &Path,
     video: &Path,
     meta: &VideoMeta,
     cfg: &AppConfig,
+    raw_dir: Option<&Path>,
     cancel: &AtomicBool,
-    mut progress: impl FnMut(f64),
+    mut progress: impl FnMut(f64, usize),
 ) -> Result<Vec<PlacedFrame>> {
     let (cols, _rows) = cfg.grid_spec();
     let cw = cell_width(cols);
+    let native = cfg.native_paste;
 
     let mut child = ffmpeg_cmd(exe)
         .args(["-nostdin", "-hide_banner", "-loglevel", "error"])
@@ -183,30 +196,75 @@ pub fn extract(
         };
 
         // 2) 再判斷是否為靜止畫面
-        let keep = match &prev_kept {
-            None => true,
-            Some(prev) => {
-                !cfg.smart_filter || should_keep(prev, &cropped, cfg.sensitivity)
+        //    原生模式 frames 裡存的就是原圖，直接拿上一張保留的來比，
+        //    不必再額外留一份原圖基準（4K 一份就是 23.7MB）。
+        let keep = if native {
+            match frames.last() {
+                None => true,
+                Some(prev) => !cfg.smart_filter || should_keep(&prev.image, &cropped, cfg.sensitivity),
+            }
+        } else {
+            match &prev_kept {
+                None => true,
+                Some(prev) => !cfg.smart_filter || should_keep(prev, &cropped, cfg.sensitivity),
             }
         };
 
         if keep {
-            // 3) 縮到單格寬度後留存（記憶體才不會爆）
+            let index = frames.len() + 1;
+
+            // 3) 原生模式的記憶體上限：邊抽邊擋，不能等整支抽完才發現爆掉
+            if native && frames.len() >= NATIVE_MAX_FRAMES {
+                let _ = child.kill();
+                let per_mb = (cropped.width() as u64 * cropped.height() as u64 * 3) as f64 / 1e6;
+                let total_mb = per_mb * NATIVE_MAX_FRAMES as f64;
+                // 小影片別顯示成「約 0.0 GB」，看起來像在開玩笑
+                let total = if total_mb >= 1000.0 {
+                    format!("{:.1} GB", total_mb / 1000.0)
+                } else {
+                    format!("{:.0} MB", total_mb)
+                };
+                bail!(
+                    "原生 100% 模式最多保留 {} 幀（{}×{}，一幀約 {:.1} MB，全部約 {} 記憶體）。\
+                     建議先開啟智慧過濾、降低抽幀頻率，或縮短片段再跑。",
+                    NATIVE_MAX_FRAMES,
+                    cropped.width(),
+                    cropped.height(),
+                    per_mb,
+                    total
+                );
+            }
+
+            // 4) 單幀原圖先存檔：一定要在 resize 之前，
+            //    否則存到的是已經被縮小的版本，Agent 放大看還是糊的。
+            if let Some(dir) = raw_dir {
+                save_png(&cropped, &dir.join(raw_frame_name(index)))?;
+            }
+
+            // 5) 原生模式 1:1 直接留著（move，不再 clone）；否則縮到單格寬度。
             //    濾鏡固定 Lanczos3：1600px 寬的全螢幕截圖縮到 750/500px 時，
             //    Nearest / Triangle 會讓小字筆畫斷掉，Lanczos3 還能保住對比。
-            let ch = cell_height(cw, cropped.width(), cropped.height());
-            let scaled = imageops::resize(&cropped, cw, ch, RESIZE_FILTER);
-            frames.push(PlacedFrame {
-                image: scaled,
-                time,
-                index: frames.len() + 1,
-            });
-            prev_kept = Some(cropped);
+            if native {
+                frames.push(PlacedFrame {
+                    image: cropped,
+                    time,
+                    index,
+                });
+            } else {
+                let ch = cell_height(cw, cropped.width(), cropped.height());
+                let scaled = imageops::resize(&cropped, cw, ch, RESIZE_FILTER);
+                frames.push(PlacedFrame {
+                    image: scaled,
+                    time,
+                    index,
+                });
+                prev_kept = Some(cropped);
+            }
         }
 
         if idx % 5 == 0 {
             let p = (idx as f64 / expected as f64).clamp(0.0, 1.0);
-            progress(p);
+            progress(p, frames.len());
         }
         // 保險：極長影片也不讓 UI 卡死
         if started.elapsed().as_secs() > 3600 {
@@ -216,7 +274,7 @@ pub fn extract(
     }
 
     let _ = child.wait();
-    progress(1.0);
+    progress(1.0, frames.len());
     Ok(frames)
 }
 
@@ -239,6 +297,22 @@ mod tests {
         assert!((d - 19.24).abs() < 0.01);
     }
 
+    /// 原生模式的記憶體安全上限就是 120 幀（HANDOFF 7.5 路線二）。
+    /// 動這個數字等於動安全邊界，要連同交接文件一起改。
+    #[test]
+    fn native_frame_cap_is_120() {
+        assert_eq!(NATIVE_MAX_FRAMES, 120);
+    }
+
+    /// 單幀原圖檔名：`001.png`，編號跟大圖 `#N`、`PlacedFrame.index` 同一個流水號。
+    #[test]
+    fn raw_frame_names_are_three_digit_png() {
+        use crate::engine::compose::raw_frame_name;
+        assert_eq!(raw_frame_name(1), "001.png");
+        assert_eq!(raw_frame_name(12), "012.png");
+        assert_eq!(raw_frame_name(120), "120.png");
+    }
+
     /// 用專案內的測試影片跑完整管線（解碼→過濾→拼圖→JPEG）。
     /// `cargo test --lib convert_sample_video -- --ignored --nocapture`
     #[test]
@@ -257,14 +331,15 @@ mod tests {
         cfg.fps = 1;
         cfg.grid = "3x4".into();
         let cancel = AtomicBool::new(false);
-        let frames = extract(&exe, video, &meta, &cfg, &cancel, |_| {}).expect("抽幀失敗");
+        let frames = extract(&exe, video, &meta, &cfg, None, &cancel, |_, _| {})
+            .expect("抽幀失敗");
         println!("kept {} frames", frames.len());
         assert!(!frames.is_empty(), "應該要抽到畫格");
 
         let out = std::path::Path::new("../artifacts/test_out");
         std::fs::create_dir_all(out).unwrap();
         for (i, chunk) in frames.chunks(12).enumerate() {
-            let page = compose_page(chunk, 3, 4);
+            let page = compose_page(chunk, 3, 4, false);
             let path = out.join(page_filename("dsh", i + 1, false));
             save_jpeg(&page, &path).expect("存檔失敗");
             println!("wrote {} ({}x{})", path.display(), page.width(), page.height());
@@ -287,13 +362,14 @@ mod tests {
         cfg.fps = 1;
         cfg.grid = "2x3".into();
         let cancel = AtomicBool::new(false);
-        let frames = extract(&exe, video, &meta, &cfg, &cancel, |_| {}).expect("抽幀失敗");
+        let frames = extract(&exe, video, &meta, &cfg, None, &cancel, |_, _| {})
+            .expect("抽幀失敗");
 
         let (cols, rows) = cfg.grid_spec();
         std::fs::create_dir_all("../artifacts").unwrap();
         for png in [false, true] {
             let chunk = &frames[..frames.len().min(6)];
-            let page = compose_page(chunk, cols, rows);
+            let page = compose_page(chunk, cols, rows, false);
             let name = if png { "sample_grid_2x3.png" } else { "sample_grid_2x3.jpg" };
             let path = std::path::Path::new("../artifacts").join(name);
             save_page(&page, &path, png).expect("存檔失敗");

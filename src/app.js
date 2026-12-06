@@ -24,6 +24,8 @@
     gridFormat: 'jpg',
     smartFilter: true,
     sensitivity: 0.1,
+    nativePaste: false,
+    exportRawFrames: false,
     autoConvertFile: true,
     autoConvertRecording: true,
     openFolder: true,
@@ -53,6 +55,10 @@
     el.className = 'status' + (kind ? ' ' + kind : '');
   }
 
+  // 使用者「非強制狀態」下選的圖組格式。勾原生即時會被強制成 PNG，
+  // 取消勾選時要靠它還原，不能直接把 png 當成使用者的選擇。
+  let lastGridFormat = 'jpg';
+
   // ── 設定 ↔ UI ─────────────────────────────────────────────
   function applyConfigToUi() {
     $('recFps').value = String(config.recFps);
@@ -76,9 +82,53 @@
     $('btnPickRoi').disabled = !config.roiEnabled;
     renderRoi(config.roi, config.roiEnabled);
 
+    $('nativePaste').checked = !!config.nativePaste;
+    $('exportRawFrames').checked = !!config.exportRawFrames;
+    // 只有「沒被強制」時讀到的格式才算使用者的選擇，取消勾選才還原得回來
+    if (!config.nativePaste && config.gridFormat) lastGridFormat = config.gridFormat;
+    syncNativeUi();
+
     renderSavePath();
     renderRecSavePath();
     renderHotkey();
+  }
+
+  /**
+   * 原生畫質兩顆勾勾的連動：
+   * - 勾①「原生拼貼」→ 圖組格式鎖 PNG（既然都 1:1 了，再讓 JPEG 咬一次就白做工）
+   * - 勾②「匯出單幀」→ 說明 raw_frames 的編號怎麼對應大圖上的 #N
+   */
+  function syncNativeUi() {
+    const native = $('nativePaste').checked;
+    const raw = $('exportRawFrames').checked;
+    const sel = $('gridFormat');
+
+    if (native) {
+      if (sel.value !== 'png') lastGridFormat = sel.value;
+      sel.value = 'png';
+      sel.disabled = true;
+    } else {
+      sel.disabled = false;
+      if (sel.value === 'png' && lastGridFormat && lastGridFormat !== 'png') {
+        sel.value = lastGridFormat;
+      }
+    }
+
+    const tips = [];
+    if (native) {
+      tips.push(
+        '① 單格維持原始像素 1:1 拼貼，整頁大圖會非常大（4K 三欄約 11584px 寬），輸出強制無損 PNG；原生模式最多保留 120 幀，超過會直接中止並提示。'
+      );
+    }
+    if (raw) {
+      tips.push(
+        '② 每張保留的幀會另存到輸出資料夾的 raw_frames/（001.png、002.png…），編號跟大圖上的 #1、#2 對應，Agent 可直接讀單張原圖。'
+      );
+    }
+
+    const note = $('nativeNote');
+    note.hidden = tips.length === 0;
+    note.textContent = tips.join(' ');
   }
 
   function renderRoi(roi, enabled) {
@@ -129,6 +179,8 @@
       gridFormat: $('gridFormat').value,
       smartFilter: $('smartFilter').checked,
       sensitivity: Number($('sensitivity').value),
+      nativePaste: $('nativePaste').checked,
+      exportRawFrames: $('exportRawFrames').checked,
       autoConvertFile: $('autoConvertFile').checked,
       autoConvertRecording: $('autoConvertRecording').checked,
       openFolder: $('openFolder').checked,
@@ -491,6 +543,13 @@
     $('smartFilter').addEventListener('change', (e) => {
       $('sensitivity').disabled = !e.target.checked;
     });
+
+    ['nativePaste', 'exportRawFrames'].forEach((id) =>
+      $(id).addEventListener('change', () => {
+        syncNativeUi();
+        scheduleSave();
+      })
+    );
 
     $('roiEnabled').addEventListener('change', async (e) => {
       const on = e.target.checked;
