@@ -1,12 +1,12 @@
 # AgentGrid — 螢幕錄影 ➔ AI 網格大圖
 
-**v1.0.0**｜Windows 桌面小工具：螢幕錄影 / 讀取既有影片 ➔ 抽幀 ➔ 過濾靜止畫面 ➔ 依實戰參數拼成
+**v1.1.0**｜Windows 桌面小工具：螢幕錄影 / 讀取既有影片 ➔ 抽幀 ➔ 過濾靜止畫面 ➔ 依實戰參數拼成
 AI 視覺模型看得清楚的網格大圖（單張寬度鎖在 1500~1600px）。
 
 - 技術棧：Rust + Tauri 2（無打包器，前端純 HTML/CSS/JS）
 - 目標產物：單一免安裝 `.exe`（約 39.7MB）
 
-## 目前進度（v1.0.0 完成）
+## 目前進度（v1.1.0 完成）
 
 | 項目 | 狀態 |
 | --- | --- |
@@ -31,7 +31,10 @@ AI 視覺模型看得清楚的網格大圖（單張寬度鎖在 1500~1600px）�
 | 錄影控制條（秒數 / 停止）、全域熱鍵、主視窗自動最小化、錄完自動載入 | ✅ |
 | 錄影格式 mp4 / mp4(H.265) / mkv（remux）/ webm（VP9 重編碼） | ✅ |
 | 影片第一幀 ROI 框選視窗（拖紅框、百分比座標、套用回寫） | ✅ |
-| 單一 exe 打包（`tauri build --no-bundle`） | ✅ 約 39.7MB |
+| 單一 exe 打包（`cargo build --release --no-bundle` 等價） | ✅ 約 39.7MB |
+| 原生 100% 解析度拼貼（跳過 resize、1:1 原始像素、強制 PNG） | ✅ v1.1.0 |
+| 原生畫質單幀匯出（`raw_frames/001.png`…，編號對應大圖 `#N`） | ✅ v1.1.0 |
+| 原生模式記憶體安全上限（120 幀，超過即中止並提示） | ✅ v1.1.0 |
 
 ## 目錄結構
 
@@ -72,6 +75,21 @@ agent-grid/
 - 靜止畫面判定：相鄰幀「單像素灰階差 > 8 的像素佔比」> 靈敏度（預設 0.1%）
 - 流程順序：**先 ROI 裁切 → 再算灰階差異 → 再拼貼**（避免空白區干擾判定）
 - 超過單頁格數自動分頁：`{影片名}_grid_01.jpg` / `.png`
+
+## 原生畫質輸出（v1.1.0）
+
+兩顆獨立勾選，**預設都不勾**（維持 v1.0.0 行為），狀態自動記憶：
+
+| 勾選 | 行為 |
+| --- | --- |
+| ① 保持原生 100% 解析度拼貼 | 完全跳過 resize，單格 = 原圖 1:1 像素；**強制無損 PNG**（格式下拉會鎖住） |
+| ② 同時匯出原生畫質單幀 | 輸出資料夾建立 `raw_frames/001.png`、`002.png`…，每張是原圖，編號對應大圖 `#1`、`#2` |
+
+- 1280×720、3x3 排版實測：原生大圖 **3904×2296**（= 3×1280+4×16 寬），未勾時 1564×979
+- 只想拿單幀、不想大圖變胖？只勾② 即可：大圖照舊縮圖，但 `raw_frames/` 仍是原圖
+- **原生模式記憶體上限 120 幀**：4K 一幀約 23.7MB，120 幀 ≈ 2.8GB。超過會直接中止並提示
+  實際尺寸與估算用量，不會讓程式吃到 OOM。長片請先開智慧過濾、降 fps 或縮短片段
+- `raw_frames/` 每次轉換前會清掉舊的 png，避免上次的殘檔讓 Agent 對錯編號
 
 ## Rust Crates
 
@@ -130,8 +148,12 @@ agent-grid/
 ## 打包
 
 ```powershell
-node node_modules/@tauri-apps/cli/tauri.js build --no-bundle
+cd src-tauri
+cargo build --release
 ```
+
+前端是純靜態、編譯期嵌入，`cargo build --release` 就會把最新前端一起打進 exe，
+不需要 `node_modules`（原本那條 `node node_modules/@tauri-apps/cli/tauri.js` 在沒裝依賴的機器會 `MODULE_NOT_FOUND`）。
 
 產出：`src-tauri/target/release/agent-grid.exe`（單一檔案，約 **39.7MB**）
 第一次啟動會把內嵌的 ffmpeg 解壓到 `%LOCALAPPDATA%\AgentGrid\bin\ffmpeg.exe`（約 105MB）。
@@ -141,7 +163,7 @@ node node_modules/@tauri-apps/cli/tauri.js build --no-bundle
 ```powershell
 cd src-tauri
 cargo run            # 開發啟動
-cargo test --lib     # 單元測試（37 個）
+cargo test --lib     # 單元測試（42 個）
 cargo test --lib render_sample_grid -- --ignored   # 產出合成樣張
 cargo test --lib render_sample_2x3_formats -- --ignored   # 產出 2x3 JPG/PNG 樣張
 cargo test --lib convert_sample_video -- --ignored --nocapture  # 用專案內測試影片跑完整管線

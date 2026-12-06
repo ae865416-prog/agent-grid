@@ -1,7 +1,7 @@
 {
   "name": "agent-grid",
   "private": true,
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "螢幕錄影 ➔ AI 視覺分析專用網格圖組工具",
   "type": "module",
   "scripts": {
