@@ -3,9 +3,12 @@ mod commands;
 mod config;
 mod engine;
 mod ffmpeg_rec;
+mod hide;
 mod hotkey_hook;
+mod hud;
 mod recorder;
 mod region_overlay;
+mod tray;
 mod util;
 
 pub use util::VideoPicked;
@@ -473,6 +476,7 @@ pub fn run() {
             commands::set_start_hotkey,
             commands::set_pause_hotkey,
             commands::toggle_pause,
+            commands::set_recbar_mode,
             commands::get_record_mode,
             commands::set_record_mode,
             commands::reset_config,
@@ -506,6 +510,19 @@ pub fn run() {
                     fit_window(&w, saved_pos);
                 });
                 watch_window_position(&win, app.handle().clone());
+            }
+
+            // 通知區域圖示：待機 / 錄影 / 暫停三態，tooltip 順便顯示累計時間。
+            if let Err(e) = tray::setup(app.handle()) {
+                trace(&format!("[tray] 建立失敗：{e}"));
+            }
+            {
+                // 每秒重畫一次 tray（只有真的有變化時才換圖，成本可忽略）。
+                let handle = app.handle().clone();
+                std::thread::spawn(move || loop {
+                    std::thread::sleep(std::time::Duration::from_millis(1000));
+                    tray::refresh(&handle);
+                });
             }
 
             // 低階鉤子先裝、先套設定值：就算等一下 RegisterHotKey 兩顆都註冊不了，

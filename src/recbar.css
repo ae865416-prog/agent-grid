@@ -1,96 +1,109 @@
-/* 浮動錄影控制條 */
-* { box-sizing: border-box; }
-
 html, body {
   margin: 0;
-  height: 100%;
-  background: #1a1a1d;
+  padding: 0;
+  background: transparent;
   overflow: hidden;
-  font-family: "Segoe UI", "Microsoft JhengHei UI", "Noto Sans TC", system-ui, sans-serif;
   user-select: none;
+  -webkit-user-select: none;
+  font-family: "Segoe UI", "Microsoft JhengHei", system-ui, sans-serif;
 }
 
 .bar {
+  box-sizing: border-box;
+  width: 100%;
+  height: 34px;
   display: flex;
   align-items: center;
-  gap: 10px;
-  height: 100%;
-  padding: 0 10px 0 14px;
-  background: #1a1a1d;
-  border: 1px solid #3a3a43;
+  gap: 8px;
+  padding: 0 7px 0 12px;
+  border-radius: 17px;
+  background: rgba(20, 20, 23, 0.86);
+  border: 1px solid rgba(255, 255, 255, 0.10);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.42);
+  backdrop-filter: blur(14px);
 }
 
 .dot {
-  width: 10px;
-  height: 10px;
+  width: 8px;
+  height: 8px;
   border-radius: 50%;
-  background: #f2485b;
-  flex: 0 0 auto;
-  animation: pulse 1.1s ease-in-out infinite;
+  flex: none;
+  background: #ff453a;
+  box-shadow: 0 0 0 3px rgba(255, 69, 58, 0.16);
+  animation: breathe 1.8s ease-in-out infinite;
 }
-@keyframes pulse {
+
+body[data-state="paused"] .dot {
+  background: #ffd60a;
+  box-shadow: 0 0 0 3px rgba(255, 214, 10, 0.16);
+  animation: none;
+}
+
+@keyframes breathe {
   0%, 100% { opacity: 1; }
-  50% { opacity: 0.25; }
+  50% { opacity: 0.38; }
 }
 
 .time {
-  font-size: 17px;
-  font-weight: 700;
+  font: 600 13px/1 ui-monospace, "Cascadia Mono", Consolas, monospace;
+  letter-spacing: 0.5px;
+  color: #f2f2f4;
   font-variant-numeric: tabular-nums;
-  letter-spacing: 1px;
-  color: #ececef;
-  min-width: 58px;
 }
 
-.hint {
-  font-size: 11.5px;
-  color: #7c7c86;
-  white-space: nowrap;
-}
+.spacer { flex: 1; }
 
-.pause {
-  height: 30px;
-  padding: 0 12px;
-  border: 1px solid #4a4a55;
-  border-radius: 8px;
-  background: #2c2c33;
-  color: #d9d9de;
-  font-family: inherit;
-  font-size: 12.5px;
-  font-weight: 600;
-  cursor: pointer;
-  white-space: nowrap;
-  margin-left: auto;
-}
-.pause:hover:not(:disabled) { background: #35353d; }
-.pause:disabled { opacity: 0.5; cursor: default; }
-
-/* 暫停中：整條變琥珀色，時間凍結 */
-body.paused .dot {
-  background: #ffc857;
-  animation: none;
-}
-body.paused .time { color: #ffc857; }
-body.paused .pause {
-  background: #3a3320;
-  border-color: #8a7433;
-  color: #ffd979;
-}
-
-.stop {
-  margin-left: 0;
-  height: 30px;
-  padding: 0 12px;
+.btn {
+  width: 26px;
+  height: 22px;
+  padding: 0;
   border: 0;
-  border-radius: 8px;
-  background: #f2485b;
-  color: #fff;
-  font-family: inherit;
-  font-size: 12.5px;
-  font-weight: 700;
-  letter-spacing: 0.3px;
+  border-radius: 6px;
+  background: transparent;
+  color: #c9c9cf;
+  font-size: 12px;
+  line-height: 1;
   cursor: pointer;
-  white-space: nowrap;
+  transition: background 120ms, color 120ms;
 }
-.stop:hover:not(:disabled) { background: #ff5a6b; }
-.stop:disabled { opacity: 0.5; cursor: default; }
+
+.btn:hover {
+  background: rgba(255, 255, 255, 0.10);
+  color: #ffffff;
+}
+
+.btn.stop:hover {
+  background: rgba(255, 69, 58, 0.20);
+  color: #ff6b61;
+}
+
+.btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+/* 收合成 48x6 小藥丸：只留紅／黃狀態燈 */
+@media (max-width: 120px) {
+  .bar {
+    width: 48px;
+    height: 6px;
+    padding: 0;
+    gap: 0;
+    border-radius: 3px;
+    background: #ff453a;
+    border-color: transparent;
+    box-shadow: 0 1px 8px rgba(0, 0, 0, 0.55);
+    backdrop-filter: none;
+  }
+
+  body[data-state="paused"] .bar {
+    background: #ffd60a;
+  }
+
+  .dot,
+  .time,
+  .spacer,
+  .btn {
+    display: none;
+  }
+}

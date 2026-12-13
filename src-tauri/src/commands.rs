@@ -598,65 +598,42 @@ fn close_recbar(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("recbar") {
         let _ = w.close();
     }
-}
-
-/// 讓視窗對「螢幕擷取」隱形（WGC / 截圖 API 看不到），但使用者照樣看得到。
-///
-/// 錄影控制條本身也是螢幕上的一個視窗，全螢幕錄影時會被一起錄進成品——
-/// 用 WDA_EXCLUDEFROMCAPTURE 讓它只存在於人眼，不存在於畫面裡。
-#[cfg(windows)]
-fn hide_from_capture(win: &tauri::WebviewWindow) {
-    #[link(name = "user32")]
-    extern "system" {
-        fn SetWindowDisplayAffinity(hwnd: isize, affinity: u32) -> i32;
-    }
-    // WDA_EXCLUDEFROMCAPTURE（Windows 10 2004+）
-    const WDA_EXCLUDEFROMCAPTURE: u32 = 0x0000_0011;
-    match win.hwnd() {
-        Ok(h) => {
-            let ok = unsafe { SetWindowDisplayAffinity(h.0 as isize, WDA_EXCLUDEFROMCAPTURE) };
-            util::trace(&format!("[recbar] 排除擷取 ok={}", ok != 0));
-        }
-        Err(e) => util::trace(&format!("[recbar] 拿不到 hwnd：{e}")),
+    // 錄影結束，主視窗回到「可以被擷取」的正常狀態
+    if let Some(main) = app.get_webview_window("main") {
+        crate::hide::show_in_capture(&main);
     }
 }
 
-#[cfg(not(windows))]
-fn hide_from_capture(_win: &tauri::WebviewWindow) {}
+/// 錄影期間把「不該入鏡」的視窗（主視窗、膠囊控制列）從擷取畫面裡拿掉。
+fn hide_chrome(app: &AppHandle) {
+    if let Some(main) = app.get_webview_window("main") {
+        crate::hide::hide_from_capture(&main);
+    }
+    if let Some(bar) = app.get_webview_window("recbar") {
+        crate::hide::hide_from_capture(&bar);
+    }
+}
 
 pub(crate) fn show_recbar(app: &AppHandle) -> Result<(), String> {
     util::trace("[recbar] step1 close");
     close_recbar(app);
 
-    util::trace("[recbar] step2 size");
-    let (sw, _sh) = recorder::display_size();
-
-    util::trace("[recbar] step3 scale");
-    let scale = app
-        .get_webview_window("main")
-        .and_then(|w| w.scale_factor().ok())
-        .unwrap_or(1.0);
-
-    let bar_w = 300.0;
-    let logical_w = sw as f64 / scale;
-    let x = (logical_w - bar_w - 18.0).max(0.0);
-
-    util::trace("[recbar] step4 build");
+    util::trace("[recbar] step2 build");
     let built = tauri::WebviewWindowBuilder::new(
         app,
         "recbar",
         tauri::WebviewUrl::App("recbar.html".into()),
     )
     .title("錄影中")
-    .inner_size(bar_w, 58.0)
-    .position(x, 18.0)
+    .inner_size(crate::hud::EXPANDED_W, crate::hud::EXPANDED_H)
+    .position(0.0, 0.0)
     .decorations(false)
     .always_on_top(true)
     .skip_taskbar(true)
     .resizable(false)
-    .shadow(true)
+    .shadow(false)
+    .transparent(true)
     .focused(false)
-    .background_color(tauri::window::Color(26, 26, 29, 255))
     .visible(false)
     .build();
 
@@ -666,7 +643,12 @@ pub(crate) fn show_recbar(app: &AppHandle) -> Result<(), String> {
             std::thread::sleep(std::time::Duration::from_millis(350));
             let _ = win.show();
             // 顯示之後才設，確保視窗已經真的成形
-            hide_from_capture(&win);
+            hide_chrome(app);
+            // 每次錄影都從展開狀態起步，順便啟動滑鼠巡檢
+            crate::hud::reset(app);
+            crate::hud::place(app);
+            crate::hud::start(app.clone());
+            crate::tray::refresh(app);
             util::trace("[recbar] built + shown");
             Ok(())
         }
@@ -1162,7 +1144,19 @@ pub fn toggle_pause(app: AppHandle) -> Result<bool, String> {
             "message": if pausing { "已暫停" } else { "繼續錄影" },
         }),
     );
+    // 熱鍵切換時把膠囊叫出來露個臉（滑鼠沒停上去就兩秒後自己收回去）
+    crate::hud::nudge(&app);
+    crate::tray::refresh(&app);
     Ok(pausing)
+}
+
+/// 膠囊展開（滑鼠移上去時前端會呼叫；收合交給後端巡檢）。
+#[tauri::command]
+pub fn set_recbar_mode(app: AppHandle, expanded: bool) -> Result<(), String> {
+    if expanded {
+        crate::hud::nudge(&app);
+    }
+    Ok(())
 }
 
 /// 目前選定的錄影模式（全螢幕 / 區域 / 視窗）。
@@ -1201,6 +1195,7 @@ pub fn stop_recording(app: AppHandle) -> Result<(), String> {
         guard.take()
     };
     close_recbar(&app);
+    crate::tray::refresh(&app);
 
     // 沒在錄影就什麼都別做：真的回到主視窗會把全螢幕遊戲踢出去
     let Some(session) = session else {

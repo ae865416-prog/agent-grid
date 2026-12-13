@@ -1,13 +1,13 @@
 (() => {
   const T = window.__TAURI__;
   const invoke = T?.core?.invoke?.bind(T.core);
+  const listen = T?.event?.listen?.bind(T.event);
 
   const timeEl = document.getElementById('time');
-  const hintEl = document.getElementById('hint');
-  const stopBtn = document.getElementById('stop');
   const pauseBtn = document.getElementById('pause');
+  const stopBtn = document.getElementById('stop');
 
-  /** 錄影真正開始的時間（這個視窗是錄影時才開的，所以從 0 起算） */
+  /** 這個視窗是錄影時才開的，所以從 0 起算 */
   const startedAt = Date.now();
   let pausedAt = 0;
   let pausedTotal = 0;
@@ -18,62 +18,72 @@
     const total = Math.max(0, Math.floor(ms / 1000));
     const mm = String(Math.floor(total / 60)).padStart(2, '0');
     const ss = String(total % 60).padStart(2, '0');
-    return mm + ':' + ss;
+    return `${mm}:${ss}`;
   }
 
-  /** 扣除暫停後的實際錄影長度（暫停時凍結） */
-  function elapsed() {
+  function elapsedMs() {
     const now = paused ? pausedAt : Date.now();
-    return now - startedAt - pausedTotal;
+    return Math.max(0, now - startedAt - pausedTotal);
   }
 
-  function tick() {
-    timeEl.textContent = fmt(elapsed());
-  }
-  tick();
-  setInterval(tick, 250);
+  // 熱鍵可以在設定頁改，實際按鍵問後端要（預設 F8 開始 / F9 暫停 / F10 停止）
+  let pauseKey = 'F9';
+  let stopKey = 'F10';
 
-  function renderPaused() {
-    document.body.classList.toggle('paused', paused);
-    pauseBtn.textContent = paused ? '繼續' : '暫停';
-    pauseBtn.disabled = busy;
-    stopBtn.disabled = busy;
-    if (paused) {
-      hintEl.textContent = '⏸ 已暫停';
-    }
-    tick();
+  function render() {
+    document.body.dataset.state = paused ? 'paused' : 'rec';
+    timeEl.textContent = fmt(elapsedMs());
+    pauseBtn.textContent = paused ? '\u25B6' : '\u23F8';
+    pauseBtn.title = paused ? `${pauseKey} 繼續` : `${pauseKey} 暫停`;
+    stopBtn.title = `${stopKey} 停止並轉圖`;
   }
 
-  // 熱鍵顯示：跟設定同步（例如 F9/F10/F8）
+  render();
+  setInterval(render, 250);
+
   invoke?.('get_hotkey_state')
-    .then((st) => {
-      if (!paused && st?.stop) hintEl.textContent = st.stop + ' 停止';
+    .then((state) => {
+      if (state?.pause) pauseKey = state.pause;
+      if (state?.stop) stopKey = state.stop;
+      render();
     })
     .catch(() => {});
 
-  T?.event?.listen?.('recording-paused', ({ payload }) => {
-    const next = !!payload?.paused;
-    if (next && !paused) {
+  // 熱鍵也能暫停／繼續，所以一律以後端事件為準
+  listen?.('recording-paused', (e) => {
+    const next = !!e?.payload?.paused;
+    if (next === paused) return;
+    if (next) {
       pausedAt = Date.now();
-    } else if (!next && paused) {
-      pausedTotal = typeof payload?.pausedMs === 'number' ? payload.pausedMs : pausedTotal + (Date.now() - pausedAt);
-      pausedAt = 0;
+    } else {
+      pausedTotal += Date.now() - pausedAt;
     }
     paused = next;
-    renderPaused();
+    render();
+  });
+
+  // 滑鼠一靠近就叫後端把膠囊展開（收合由後端巡檢決定）
+  const expand = () => invoke?.('set_recbar_mode', { expanded: true }).catch(() => {});
+  document.addEventListener('mouseenter', expand);
+  document.addEventListener('mousemove', () => {
+    if (window.innerWidth <= 120) expand();
   });
 
   pauseBtn.addEventListener('click', async () => {
     if (!invoke || busy) return;
     busy = true;
-    renderPaused();
     try {
-      await invoke('toggle_pause');
+      const nowPaused = await invoke('toggle_pause');
+      if (nowPaused !== paused) {
+        if (nowPaused) pausedAt = Date.now();
+        else pausedTotal += Date.now() - pausedAt;
+        paused = !!nowPaused;
+      }
+      render();
     } catch (e) {
       pauseBtn.title = String(e);
     } finally {
       busy = false;
-      renderPaused();
     }
   });
 
@@ -82,14 +92,14 @@
     busy = true;
     stopBtn.disabled = true;
     pauseBtn.disabled = true;
-    stopBtn.textContent = '收尾中...';
+    stopBtn.textContent = '\u2026';
     try {
       await invoke('stop_recording');
     } catch (e) {
-      stopBtn.textContent = '失敗';
+      stopBtn.textContent = '\u23F9';
       stopBtn.title = String(e);
       busy = false;
-      renderPaused();
+      render();
     }
   });
 })();

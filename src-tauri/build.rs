@@ -2,6 +2,8 @@ fn main() {
     tauri_build::build();
 
     println!("cargo:rerun-if-changed=binaries/ffmpeg.exe");
+    // 前端是純靜態檔案（無打包器）：改 HTML/CSS/JS 也要重新嵌入資源
+    println!("cargo:rerun-if-changed=../src");
     println!("cargo::rustc-check-cfg=cfg(has_bundled_ffmpeg)");
 
     let src = std::path::Path::new("binaries/ffmpeg.exe");

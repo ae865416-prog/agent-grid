@@ -33,6 +33,11 @@
 | 兩顆目錄按鈕一點就整窗凍住 | `parking_lot::Mutex` 不可重入，同一行暫存 guard 又 lock 一次 | 抽出純函式 `dialog_start_dir`，一把鎖只 lock 一次 | `commands::dialog_start_dir` |
 | 視窗位移把視窗拖到螢幕外 | 記住的位置沒驗證 | `decide_position` 檢查是否還在實際工作區內 | `lib::decide_position` |
 | 150% 縮放下座標系全錯 | 沒宣告 Per-Monitor V2 | 啟動最前面 `SetProcessDpiAwarenessContext` | `lib::run` |
+| 改了 HTML/CSS/JS，跑起來還是舊畫面 | `tauri-build` 不會自動監看 `frontendDist` 目錄，前端沒重新嵌入 exe | `build.rs` 加 `cargo:rerun-if-changed=../src` | `src-tauri/build.rs` |
+| 系統匣圖示一閃就不見、`tray_by_id` 回 `None` | `TrayIcon` 是引用計數，`build()` 的回傳值被丟掉就等於移除圖示 | 把回傳值存進 static（`tray::TRAY`），不要只呼叫 `build(app)?;` | `tray::setup` |
+| 通知區域圖示每秒閃一下 | 每秒無條件 `set_icon` 重畫 | 狀態或秒數沒變就跳過 | `tray::refresh` |
+| 用 PowerShell 截圖量 UI 座標，怎麼量都對不上 | 非 DPI-aware 的擷取把物理／邏輯座標混在一起 | 先 `SetProcessDpiAwarenessContext(-4)` 再用 `ImageGrab.grab`，或直接讀 tauri 的 `outer_position()` | 驗證腳本 |
+| 膠囊在 150% 縮放下被丟到螢幕右邊 | 混用邏輯座標與物理座標（tauri 剛建視窗時 scale 還沒生效） | 一律用物理像素，設定完回讀 `outer_position/outer_size` 校正 | `hud::place` |
 
 ## 選視窗 / 框選
 

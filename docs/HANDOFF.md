@@ -1,21 +1,21 @@
 # AgentGrid 交接
 
-> 最後更新：2026-12-13 11:50（Asia/Taipei）
+> 最後更新：2026-12-13 12:40（Asia/Taipei）
 
 ## 現在狀態
 
-- 版本 **v1.1.0**（tag 已發佈），分支 `main`，最近 commit `2165807`
+- 版本 **v1.1.0**（tag 已發佈），分支 `main`，最近 commit `98f97c8` ＋ 本階段未提交變更
 - 定位：Windows 桌面小工具 —— 螢幕錄影 / 讀影片 → 抽幀 → 拼成 AI 看得清楚的網格大圖
 - 技術：Rust + Tauri 2，前端純 HTML/CSS/JS（無打包器），單一 exe
 - 錄影：三模式（全螢幕 / 框選區域 / 視窗）、五種容器、系統聲＋麥克風、
-  F9 開始 / F10 停止 / F8 暫停（三顆都可在設定頁改）、暫停時間軸源頭扣除、
+  F8 開始 / F9 暫停 / F10 停止（三顆都可在設定頁改）、暫停時間軸源頭扣除、
   錄影控制列不被錄進成品
 
 ### 常用指令
 
 ```powershell
 cd src-tauri
-cargo test --offline --lib   # 43 passed / 7 ignored
+cargo test --offline --lib   # 49 passed / 7 ignored
 cargo build --release --offline
 # 成品：src-tauri/target/release/agent-grid.exe（桌面捷徑指這裡）
 ```
@@ -28,35 +28,55 @@ cargo build --release --offline
    `src-tauri/Cargo.toml` 用 `[patch.crates-io]` 指過去。**不要刪掉這個目錄**，
    否則依賴會退回 registry 版本、暫停時間軸補償失效。
 
-## 下一步（下一階段，尚未開工）
+## 本階段已完成（2026-12-13）：tray ＋ 頂部膠囊 ＋ 防錄影隱藏
 
-把右上角懸浮狀態字卡重構成「工作列圖示動態變色 ＋ 頂部自動收合膠囊」，
-並確保 Windows 10 上任何控制列都不會被 WGC 錄進影片。
+### 1. 防錄影隱藏 — `src-tauri/src/hide.rs`
 
-### 1. Win10 防錄影隱藏
+- 錄影開始時，**主視窗與膠囊**都套 `WDA_EXCLUDEFROMCAPTURE`（Win10 2004+）；
+  失敗才退回 `WDA_MONITOR`（舊版 Win10：使用者看得到，成品裡是一塊黑）。
+- 錄影結束（`commands::close_recbar`）會把主視窗恢復成可擷取（`show_in_capture`），
+  所以**平常**要截 AgentGrid 介面回報問題是正常的，只有錄影中才會隱形。
+- 已實測：錄影中 DPI-aware 全螢幕截圖，膠囊完全不見。
+- 除錯開關：環境變數 `AGENTGRID_SHOW_CAPTURE=1` 可以整段跳過（要截圖看 UI 時用）。
 
-- 主視窗與膠囊視窗建立/顯示時呼叫 `SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)`（`0x00000011`）。
-- 舊版 Win10 若回傳失敗，fallback `WDA_MONITOR`（`0x00000001`）：使用者看得到、WGC 錄不到。
-- 現況：目前只有 recbar 套了這個屬性（`commands::hide_from_capture`），主視窗還沒。
+### 2. 系統工作列圖示 — `src-tauri/src/tray.rs`
 
-### 2. 系統工作列圖示（Tauri 2 tray）
+- 純 Rust 畫 32x32 RGBA：待機灰 / 錄影紅 / 暫停黃（暫停時中間兩道深色直槓）。
+- tooltip：`AgentGrid · 錄影中 00:12`，每秒巡一次，**只有狀態或秒數變了才重畫**。
+- 右鍵選單：顯示主視窗 / 開始錄影（全螢幕）/ 暫停·繼續 / 停止錄影 / 結束。
+- 左鍵點圖示 = 叫回主視窗。
+- ⚠️ `build()` 回傳的 `TrayIcon` 一定要留著（現在存 static `TRAY`）；
+  它是引用計數的，drop 掉最後一份就等於把圖示從通知區域移除。
+- ⚠️ Windows 11 預設會把新圖示收進右下角「^」的隱藏區，不是 bug。
 
-- 純 Rust 動態生成 32x32 RGBA 圓形圖示，不需圖檔。
-- 顏色與 tooltip 同步狀態：待機灰／錄影中紅（tooltip「● 錄影中 - 00:12」）／暫停琥珀（「⏸ 已暫停 - 00:12」）。
-- 右鍵選單：暫停/繼續（F8）、停止並儲存、顯示主視窗。
+### 3. 頂部自動收合膠囊 — `src-tauri/src/hud.rs` ＋ `src/recbar.{html,css,js}`
 
-### 3. 頂部自動收合膠囊
+- 尺寸 224x34、圓角半透明，貼主螢幕工作區頂端置中；滑鼠離開 2 秒 → 縮成 48x6 小藥丸
+  （紅／黃），滑鼠回到頂部中央附近、或按暫停熱鍵切換狀態時再展開。
+- 待機（沒錄影）時整個視窗關掉，不佔位。
+- 時間由前端自己計時，暫停時凍結；`recording-paused` 事件會讓前端跟後端對齊。
+- 幾何**全部用物理像素**算，設定完還會回讀 `outer_position/outer_size` 校正；
+  這台 150% 縮放，混用邏輯座標會把膠囊丟到螢幕右邊（詳見 PITFALLS）。
+- 停止鈕、暫停鈕圖示化（⏸ / ▶ / ⏹），快捷鍵資訊放 `title`。
 
-- 位置：螢幕正上方置中（y = 0），`decorations:false`、`transparent:true`、`alwaysOnTop:true`、`focusable:false`，同樣套 `WDA_EXCLUDEFROMCAPTURE`。
-- 展開態：高 30px 圓角膠囊、半透明毛玻璃；只放狀態燈（紅呼吸燈／黃 ⏸）、等寬字體累計時間、`[⏸ / ▶]` 與 `[⏹]` 兩個極簡按鈕（快捷鍵放 title）。
-- 自動收合：滑鼠離開 2000ms 且錄影/暫停中 → 縮成 48x6 圓角小藥丸，只留紅/黃指示燈。
-- 展開時機：滑鼠移近細條、或按 F8 切換狀態（快捷鍵觸發則顯示 2 秒後若無滑鼠停留再收合）。
-- 待機（未錄影）直接隱藏膠囊視窗。
+### 驗證方式（都跑過）
 
-### 收尾提醒
+```powershell
+# 只看控制列，不真的錄影
+$env:AGENTGRID_TEST_RECBAR=1
 
-- 這階段會動到 `tauri.conf.json`、視窗管理與前端狀態事件，記得先確認 tray 權限設定。
-- 改完請自己確認：待機/錄影/暫停三態的圖示、tooltip、膠囊收合行為，以及主視窗是否也該隱藏擷取。
+# 真的錄 12 秒，第 3 秒暫停、停 5 秒（驗紅→黃→紅與 tray 狀態）
+$env:AGENTGRID_TEST_RECORD=12; $env:AGENTGRID_TEST_PAUSE_AT=3; $env:AGENTGRID_TEST_PAUSE_HOLD=5
+```
+
+驗證小抄：截圖時務必用 DPI-aware 的方式抓，不然量到的位置全部會對不上（PITFALLS 有寫）。
+
+## 下一步
+
+- 等風看過膠囊的視覺細節（寬度、毛玻璃、按鈕間距都在 `hud.rs` 常數與 `recbar.css`）。
+- 若要固定顯示 tray 圖示（不進隱藏區）得動使用者 registry，先不做。
+- release 版還沒重建：確認這輪沒問題後 `cargo build --release --offline` 更新桌面捷徑那顆。
+- 舊的 `commands::pick_window_to_record` 等流程不變，但之後若新增視窗記得也套 `hide::hide_from_capture`。
 
 ## 索引
 
