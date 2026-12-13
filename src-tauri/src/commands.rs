@@ -116,43 +116,65 @@ pub async fn pick_record_dir(
     Ok(picked.map(|p| p.to_string_lossy().to_string()))
 }
 
-/// 熱鍵註冊後**實際生效**的兩顆鍵（撞鍵或註冊失敗時後端會自動換候選鍵）。
+/// 熱鍵註冊後**實際生效**的三顆鍵（撞鍵或註冊失敗時後端會自動換候選鍵）。
 #[derive(serde::Serialize)]
 pub struct HotkeyApplied {
     pub stop: crate::config::HotkeyDef,
     pub start: crate::config::HotkeyDef,
+    pub pause: crate::config::HotkeyDef,
 }
 
 impl HotkeyApplied {
-    fn from_pair(stop: crate::config::HotkeyDef, start: crate::config::HotkeyDef) -> Self {
-        Self { stop, start }
+    fn from_triple(
+        stop: crate::config::HotkeyDef,
+        start: crate::config::HotkeyDef,
+        pause: crate::config::HotkeyDef,
+    ) -> Self {
+        Self { stop, start, pause }
     }
 }
 
-/// 重註冊兩顆熱鍵並寫回設定；呼叫端只提供「想改的那一顆」，另一顆沿用目前設定。
+/// 重註冊三顆熱鍵並寫回設定；呼叫端只提供「想改的那一顆」，其餘沿用目前設定。
 fn apply_and_store(
     app: &AppHandle,
     state: &State<'_, AppState>,
     stop: Option<crate::config::HotkeyDef>,
     start: Option<crate::config::HotkeyDef>,
+    pause: Option<crate::config::HotkeyDef>,
 ) -> Result<HotkeyApplied, String> {
-    let (want_stop, want_start) = {
+    let (want_stop, want_start, want_pause) = {
         let cfg = state.config.lock();
         (
             stop.unwrap_or_else(|| cfg.hotkey.clone()),
             start.unwrap_or_else(|| cfg.start_hotkey.clone()),
+            pause.unwrap_or_else(|| cfg.pause_hotkey.clone()),
         )
     };
-    let (applied_stop, applied_start) = crate::apply_hotkeys(app, &want_stop, &want_start)?;
+    let (applied_stop, applied_start, applied_pause) =
+        crate::apply_hotkeys(app, &want_stop, &want_start, &want_pause)?;
 
     let snapshot = {
         let mut cfg = state.config.lock();
         cfg.hotkey = applied_stop.clone();
         cfg.start_hotkey = applied_start.clone();
+        // 暫停鍵一顆都沒註冊成功時不要寫空值蓋掉使用者設定
+        if !applied_pause.code.is_empty() {
+            cfg.pause_hotkey = applied_pause.clone();
+        }
         cfg.clone()
     };
     config::save(&snapshot).map_err(|e| format!("設定存檔失敗：{e}"))?;
-    Ok(HotkeyApplied::from_pair(applied_stop, applied_start))
+    Ok(HotkeyApplied::from_triple(
+        applied_stop,
+        applied_start,
+        applied_pause,
+    ))
+}
+
+/// 熱鍵到底註冊成了沒（前端啟動時顯示，避免「按了沒反應」只能靠猜）。
+#[tauri::command]
+pub fn get_hotkey_state(state: State<'_, AppState>) -> crate::HotkeyState {
+    state.hotkey_state.lock().clone()
 }
 
 #[tauri::command]
@@ -161,7 +183,7 @@ pub fn set_hotkey(
     hotkey: crate::config::HotkeyDef,
     state: State<'_, AppState>,
 ) -> Result<HotkeyApplied, String> {
-    apply_and_store(&app, &state, Some(hotkey), None)
+    apply_and_store(&app, &state, Some(hotkey), None, None)
 }
 
 /// 設定「開始錄影」熱鍵（跟停止熱鍵各自獨立）。
@@ -171,7 +193,17 @@ pub fn set_start_hotkey(
     hotkey: crate::config::HotkeyDef,
     state: State<'_, AppState>,
 ) -> Result<HotkeyApplied, String> {
-    apply_and_store(&app, &state, None, Some(hotkey))
+    apply_and_store(&app, &state, None, Some(hotkey), None)
+}
+
+/// 設定「暫停／繼續」熱鍵（預設 F8）。
+#[tauri::command]
+pub fn set_pause_hotkey(
+    app: AppHandle,
+    hotkey: crate::config::HotkeyDef,
+    state: State<'_, AppState>,
+) -> Result<HotkeyApplied, String> {
+    apply_and_store(&app, &state, None, None, Some(hotkey))
 }
 
 #[tauri::command]
@@ -182,7 +214,7 @@ pub fn reset_config(app: AppHandle, state: State<'_, AppState>) -> Result<AppCon
         cfg.clone()
     };
     config::save(&next).map_err(|e| format!("設定存檔失敗：{e}"))?;
-    if let Err(e) = crate::apply_hotkeys(&app, &next.hotkey, &next.start_hotkey) {
+    if let Err(e) = crate::apply_hotkeys(&app, &next.hotkey, &next.start_hotkey, &next.pause_hotkey) {
         log::warn!("還原預設後重設熱鍵失敗：{e}");
     }
     Ok(next)
@@ -568,6 +600,30 @@ fn close_recbar(app: &AppHandle) {
     }
 }
 
+/// 讓視窗對「螢幕擷取」隱形（WGC / 截圖 API 看不到），但使用者照樣看得到。
+///
+/// 錄影控制條本身也是螢幕上的一個視窗，全螢幕錄影時會被一起錄進成品——
+/// 用 WDA_EXCLUDEFROMCAPTURE 讓它只存在於人眼，不存在於畫面裡。
+#[cfg(windows)]
+fn hide_from_capture(win: &tauri::WebviewWindow) {
+    #[link(name = "user32")]
+    extern "system" {
+        fn SetWindowDisplayAffinity(hwnd: isize, affinity: u32) -> i32;
+    }
+    // WDA_EXCLUDEFROMCAPTURE（Windows 10 2004+）
+    const WDA_EXCLUDEFROMCAPTURE: u32 = 0x0000_0011;
+    match win.hwnd() {
+        Ok(h) => {
+            let ok = unsafe { SetWindowDisplayAffinity(h.0 as isize, WDA_EXCLUDEFROMCAPTURE) };
+            util::trace(&format!("[recbar] 排除擷取 ok={}", ok != 0));
+        }
+        Err(e) => util::trace(&format!("[recbar] 拿不到 hwnd：{e}")),
+    }
+}
+
+#[cfg(not(windows))]
+fn hide_from_capture(_win: &tauri::WebviewWindow) {}
+
 pub(crate) fn show_recbar(app: &AppHandle) -> Result<(), String> {
     util::trace("[recbar] step1 close");
     close_recbar(app);
@@ -609,6 +665,8 @@ pub(crate) fn show_recbar(app: &AppHandle) -> Result<(), String> {
             // 等 WebView 把內容畫好再露臉，避免先看到一塊底色
             std::thread::sleep(std::time::Duration::from_millis(350));
             let _ = win.show();
+            // 顯示之後才設，確保視窗已經真的成形
+            hide_from_capture(&win);
             util::trace("[recbar] built + shown");
             Ok(())
         }
@@ -673,6 +731,10 @@ pub fn start_recording(app: AppHandle, area: bool, config: AppConfig) -> Result<
 /// 全螢幕：WGC 擷取 + MF 硬體編碼
 fn start_full_flow(app: &AppHandle, config: &AppConfig) -> Result<(), String> {
     let size = recorder::target_size(&config.rec_resolution).map_err(|e| e.to_string())?;
+    // WGC 送來的幀一定是原生解析度，MF 編碼器又不會縮放，所以 1080/720 只能
+    // 先錄原生、停止後再用 ffmpeg 縮（見 finish_recording）。
+    let native = recorder::display_size();
+    let downscale = (size.1 < native.1).then_some(size.1);
     let dir = recording_dir(config);
     std::fs::create_dir_all(&dir).map_err(|e| format!("建立錄影資料夾失敗：{e}"))?;
 
@@ -686,7 +748,10 @@ fn start_full_flow(app: &AppHandle, config: &AppConfig) -> Result<(), String> {
     let hevc = config.rec_format == "mp4hevc";
     let started = recorder::start(raw.clone(), config.rec_fps, size, hevc)
         .map_err(|e| e.to_string())?;
-    util::trace(&format!("[full] wgc started (要求 HEVC = {hevc})"));
+    let fps_used = started.fps;
+    util::trace(&format!(
+        "[full] wgc started (要求 HEVC = {hevc}, fps = {fps_used})"
+    ));
 
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.minimize();
@@ -704,13 +769,20 @@ fn start_full_flow(app: &AppHandle, config: &AppConfig) -> Result<(), String> {
         format: config.rec_format.clone(),
         started_at: std::time::Instant::now(),
         is_area: false,
+        downscale,
         audio,
     });
 
     let mut message = format!(
         "錄影中 · {}x{} · {}fps · 熱鍵停止",
-        size.0, size.1, config.rec_fps
+        size.0, size.1, fps_used
     );
+    if fps_used != config.rec_fps {
+        message.push_str(&format!(
+            "（4K 用 H.264 只能 {}fps，要 60fps 請選 H.265）",
+            fps_used
+        ));
+    }
     if let Some(n) = &audio_note {
         message.push_str(&format!("（{n}）"));
     }
@@ -720,7 +792,7 @@ fn start_full_flow(app: &AppHandle, config: &AppConfig) -> Result<(), String> {
         serde_json::json!({
             "recording": true,
             "size": [size.0, size.1],
-            "fps": config.rec_fps,
+            "fps": fps_used,
             "message": message,
         }),
     );
@@ -826,6 +898,8 @@ pub(crate) fn start_area_recording(
         format: config.rec_format.clone(),
         started_at: std::time::Instant::now(),
         is_area: true,
+        // 區域錄影是在 ffmpeg 端就縮好，收尾不必再縮一次
+        downscale: None,
         audio,
     });
 
@@ -979,10 +1053,13 @@ fn start_window_inner(
     let hevc = config.rec_format == "mp4hevc";
     let started = recorder::start_window(hwnd, raw.clone(), config.rec_fps, hevc)
         .map_err(|e| e.to_string())?;
+    let (sw, sh) = *started.size.lock();
     util::trace(&format!(
-        "[window] wgc started {}x{} (要求 HEVC = {hevc})",
-        started.size.0, started.size.1
+        "[window] wgc started {sw}x{sh} (要求 HEVC = {hevc})"
     ));
+    // 視窗模式同樣先錄原生尺寸，停止後才縮；比目標小的視窗不放大
+    let target = recorder::target_size(&config.rec_resolution).map_err(|e| e.to_string())?;
+    let downscale = (target.1 < sh).then_some(target.1);
 
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.minimize();
@@ -1000,6 +1077,7 @@ fn start_window_inner(
         format: config.rec_format.clone(),
         started_at: std::time::Instant::now(),
         is_area: false,
+        downscale,
         audio,
     });
 
@@ -1029,21 +1107,110 @@ pub fn cancel_region(app: AppHandle) -> Result<(), String> {    crate::region_ov
     Ok(())
 }
 
+/// 暫停／繼續切換。回傳切換後是不是暫停中。
+///
+/// 全螢幕與視窗錄影走 WGC：暫停期間直接丟幀（不複製貼圖、不寫 sample），
+/// 恢復後把「累計暫停時長」餵給編碼器，時間軸在寫進 MF 之前就扣掉了。
+/// 所以成品時間軸完全連續，收尾不必再跑 select + setpts。
+/// 區域錄影是 ffmpeg 子行程在擷取，沒有暫停指令，直接擋掉。
+#[tauri::command]
+pub fn toggle_pause(app: AppHandle) -> Result<bool, String> {
+    let state = app.state::<AppState>();
+    let (clock, audio_ctl) = {
+        let guard = state.recorder.lock();
+        let Some(session) = guard.as_ref() else {
+            return Err("現在沒有在錄影".into());
+        };
+        match &session.rec {
+            crate::ActiveRec::Full(s) | crate::ActiveRec::Window(s) => (
+                s.pause.clone(),
+                session.audio.as_ref().map(|a| a.control.clone()),
+            ),
+            crate::ActiveRec::Area(_) => {
+                return Err("區域錄影不支援暫停".into());
+            }
+        }
+    };
+
+    let pausing = !clock.is_paused();
+    if pausing {
+        // 影像與音訊同步停：音訊執行緒連 GetBuffer 都不再做
+        if let Some(a) = &audio_ctl {
+            a.set_paused(true);
+        }
+        clock.pause();
+        util::trace("[pause] 暫停（停止送幀、停止寫 WAV）");
+    } else {
+        // 恢復：先把兩路 WASAPI 緩衝清空（暫停期間累積的舊封包全部丟掉），
+        // 再解掉 paused，避免恢復瞬間爆音或延遲。
+        if let Some(a) = &audio_ctl {
+            a.flush_blocking();
+            a.set_paused(false);
+        }
+        let delta = clock.resume();
+        util::trace(&format!(
+            "[pause] 繼續（這次 {:.2}s，累計 {:.2}s）",
+            delta.as_secs_f64(),
+            clock.total().as_secs_f64()
+        ));
+    }
+    let _ = app.emit(
+        "recording-paused",
+        serde_json::json!({
+            "paused": pausing,
+            "pausedMs": clock.total().as_millis() as u64,
+            "message": if pausing { "已暫停" } else { "繼續錄影" },
+        }),
+    );
+    Ok(pausing)
+}
+
+/// 目前選定的錄影模式（全螢幕 / 區域 / 視窗）。
+#[tauri::command]
+pub fn get_record_mode(state: State<'_, AppState>) -> String {
+    state.config.lock().record_mode.clone()
+}
+
+/// 切換錄影模式。只是「選定」，不會開始錄影；要開始請按開始鈕或熱鍵。
+#[tauri::command]
+pub fn set_record_mode(
+    app: AppHandle,
+    mode: String,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    if !matches!(mode.as_str(), "fullscreen" | "area" | "window") {
+        return Err(format!("未知的錄影模式：{mode}"));
+    }
+    let snapshot = {
+        let mut cfg = state.config.lock();
+        cfg.record_mode = mode.clone();
+        cfg.clone()
+    };
+    config::save(&snapshot).map_err(|e| format!("設定存檔失敗：{e}"))?;
+    util::trace(&format!("[mode] 選定 {mode}"));
+    let _ = app.emit("record-mode", mode.clone());
+    Ok(mode)
+}
+
 #[tauri::command]
 pub fn stop_recording(app: AppHandle) -> Result<(), String> {
     util::trace("[rec] stop_recording called");
     let state = app.state::<AppState>();
-    let session = state.recorder.lock().take();
+    let session = {
+        let mut guard = state.recorder.lock();
+        guard.take()
+    };
     close_recbar(&app);
+
+    // 沒在錄影就什麼都別做：真的回到主視窗會把全螢幕遊戲踢出去
+    let Some(session) = session else {
+        return Ok(());
+    };
 
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.unminimize();
         let _ = w.set_focus();
     }
-
-    let Some(session) = session else {
-        return Ok(());
-    };
 
     let _ = app.emit(
         "recording-state",
@@ -1086,8 +1253,29 @@ fn finish_recording(
         raw_path,
         format,
         audio,
+        downscale,
         ..
     } = session;
+
+    // 音訊比影像晚開 0.1~0.5 秒（WASAPI 初始化比 WGC 慢），
+    // 不補償的話成品會「聲音比畫面早」。這裡算出兩邊起點的差值，
+    // 收尾用 -itsoffset 把音軌往後推到跟第一幀對齊。
+    let video_t0 = match &rec {
+        crate::ActiveRec::Full(s) | crate::ActiveRec::Window(s) => *s.t0.lock(),
+        crate::ActiveRec::Area(_) => None,
+    };
+    let audio_first = audio.as_ref().and_then(|a| a.first_write_at());
+    let audio_offset = video_t0.zip(audio_first).and_then(|(v, a)| {
+        let d = if a >= v {
+            (a - v).as_secs_f64()
+        } else {
+            -((v - a).as_secs_f64())
+        };
+        (d.abs() >= 0.03).then_some(d)
+    });
+    util::trace(&format!(
+        "[finish] t0={video_t0:?} audio_first={audio_first:?} offset={audio_offset:?}"
+    ));
 
     // 先把音軌收乾淨（會補完 WAV header）。音訊出任何事都不影響影片。
     let mut notes: Vec<String> = Vec::new();
@@ -1097,31 +1285,54 @@ fn finish_recording(
         a.stop();
     }
 
-    // 先記下實際用的編碼，才知道有沒有發生「要求 HEVC 卻降級」的情況
-    let downgrade_note = match rec {
+    // 先記下實際用的編碼與錄下來的尺寸，才知道有沒有發生「要求 HEVC 卻降級」、
+    // 以及要不要在收尾時縮到 1080/720（stop 會把 StartedRecording 吃掉）
+    let (downgrade_note, actual_height) = match rec {
         crate::ActiveRec::Full(r) => {
             let used = r.codec_used.lock().clone();
             let requested = r.hevc_requested;
+            let h = r.size.lock().1;
             recorder::stop(r)?;
-            (requested && used != "hevc").then(|| "系統缺少 HEVC 編碼器，已改用 H.264".to_string())
+            (
+                (requested && used != "hevc")
+                    .then(|| "系統缺少 HEVC 編碼器，已改用 H.264".to_string()),
+                h,
+            )
         }
         crate::ActiveRec::Area(r) => {
             let note = r
                 .hevc_downgraded()
                 .then(|| "找不到可用的 HEVC 編碼器，已改用 H.264".to_string());
+            let h = r.region.h as u32;
             r.stop()?;
-            note
+            (note, h)
         }
         crate::ActiveRec::Window(r) => {
             let used = r.codec_used.lock().clone();
             let requested = r.hevc_requested;
+            let h = r.size.lock().1;
             recorder::stop(r)?;
-            (requested && used != "hevc").then(|| "系統缺少 HEVC 編碼器，已改用 H.264".to_string())
+            (
+                (requested && used != "hevc")
+                    .then(|| "系統缺少 HEVC 編碼器，已改用 H.264".to_string()),
+                h,
+            )
         }
     };
     if let Some(n) = downgrade_note {
         notes.push(n);
     }
+
+    // 只有「真的比目標高」才縮，小視窗不放大
+    let scale_h = downscale.filter(|h| actual_height > *h);
+    if let Some(h) = scale_h {
+        notes.push(format!("已縮放為 {h}p"));
+    }
+    util::trace(&format!(
+        "[finish] raw={} recorded_h={actual_height} scale_to={scale_h:?} audio={}",
+        raw_path.display(),
+        wav_path.is_some()
+    ));
 
     let has_audio = wav_path
         .as_ref()
@@ -1135,8 +1346,8 @@ fn finish_recording(
         _ => "mp4",
     };
 
-    // 沒有音訊、格式又是 mp4 家族 → 原始檔就是成品，不用再跑一次 ffmpeg
-    if !has_audio && target_ext == "mp4" {
+    // 沒有音訊、不需要縮放、格式又是 mp4 家族 → 原始檔就是成品
+    if !has_audio && scale_h.is_none() && target_ext == "mp4" {
         return Ok((raw_path, join_notes(notes)));
     }
 
@@ -1150,6 +1361,7 @@ fn finish_recording(
 
     let is_webm = target_ext == "webm";
     let wants_faststart = target_ext == "mp4" || target_ext == "mov";
+    let scale_expr = scale_h.map(|h| format!("scale=-2:{h}"));
 
     let mut args: Vec<&str> = vec!["-map", "0:v:0"];
     if has_audio {
@@ -1157,24 +1369,40 @@ fn finish_recording(
     }
     if is_webm {
         // webm 只能走 VP9（/Opus），影像一定要重編碼
+        if let Some(vf) = &scale_expr {
+            args.extend(["-vf", vf.as_str()]);
+        }
         args.extend([
             "-c:v", "libvpx-vp9", "-b:v", "0", "-crf", "32", "-row-mt", "1", "-cpu-used", "4",
         ]);
         if has_audio {
-            args.extend(["-c:a", "libopus", "-b:a", "128k", "-shortest"]);
+            args.extend(["-c:a", "libopus", "-b:a", "128k"]);
+        }
+    } else if let Some(vf) = &scale_expr {
+        // 要縮放就只能重編碼（MF 錄的是原生尺寸，這裡才是真正變小的地方）
+        // veryfast + crf 20：1080p 輸出畫質夠、4K 降頻也不用等太久。
+        // fps_mode vfr：時間軸是「每幀一個時間戳」，不要讓 ffmpeg 補成固定幀率。
+        args.extend(["-vf", vf.as_str(), "-fps_mode", "vfr"]);
+        args.extend(["-c:v", "libx264", "-preset", "veryfast", "-crf", "20"]);
+        if has_audio {
+            args.extend(["-c:a", "aac", "-b:a", "192k"]);
+        }
+        if wants_faststart {
+            args.extend(["-movflags", "+faststart"]);
         }
     } else {
         // mp4/mp4hevc/mov/mkv：影像零重編碼，只換容器或加音軌
-        args.extend(["-c:v", "copy"]);
+        args.extend(["-c:v", "copy", "-fps_mode", "vfr"]);
         if has_audio {
-            args.extend(["-c:a", "aac", "-b:a", "192k", "-shortest"]);
+            args.extend(["-c:a", "aac", "-b:a", "192k"]);
         }
         if wants_faststart {
             args.extend(["-movflags", "+faststart"]);
         }
     }
 
-    run_ffmpeg(&raw_path, wav_path.as_deref(), &tmp_out, &args)?;
+    run_ffmpeg(&raw_path, wav_path.as_deref(), audio_offset, &tmp_out, &args)?;
+    util::trace(&format!("[finish] ffmpeg -> {}", tmp_out.display()));
 
     let _ = std::fs::remove_file(&raw_path);
     if final_path != tmp_out {
@@ -1201,6 +1429,7 @@ fn join_notes(notes: Vec<String>) -> Option<String> {
 fn run_ffmpeg(
     input: &std::path::Path,
     audio: Option<&std::path::Path>,
+    audio_offset: Option<f64>,
     output: &std::path::Path,
     args: &[&str],
 ) -> anyhow::Result<()> {
@@ -1214,6 +1443,10 @@ fn run_ffmpeg(
     cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
         .arg(input);
     if let Some(a) = audio {
+        // 音軌起點對齊：正值 = 音訊往後推（音訊比影像晚開始）
+        if let Some(off) = audio_offset {
+            cmd.arg("-itsoffset").arg(format!("{off:.3}"));
+        }
         cmd.arg("-i").arg(a);
     }
     let status = cmd

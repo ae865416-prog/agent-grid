@@ -3,6 +3,7 @@ mod commands;
 mod config;
 mod engine;
 mod ffmpeg_rec;
+mod hotkey_hook;
 mod recorder;
 mod region_overlay;
 mod util;
@@ -30,6 +31,8 @@ pub struct RecordingSession {
     pub format: String,
     pub started_at: Instant,
     pub is_area: bool,
+    /// 全螢幕／視窗是「原生尺寸編碼」，收尾時才縮到這個高度（None = 不縮）
+    pub downscale: Option<u32>,
     /// 有勾選音訊才會有值；停止時要先收它，再跟影片合併
     pub audio: Option<audio::AudioMixer>,
 }
@@ -54,6 +57,35 @@ pub struct AppState {
     pub starting: AtomicBool,
     /// ROI 視窗開啟中的防重入鎖（同樣的理由：抽幀＋建視窗都在背景執行緒）
     pub roi_opening: AtomicBool,
+    /// 熱鍵註冊結果（前端啟動時顯示「熱鍵沒生效」用）
+    pub hotkey_state: Mutex<HotkeyState>,
+}
+
+/// 熱鍵註冊結果，給前端顯示「到底註冊成了沒」。
+#[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HotkeyState {
+    pub ok: bool,
+    /// 實際生效的停止熱鍵
+    pub stop: String,
+    /// 實際生效的開始熱鍵（撞鍵時可能是備援鍵，跟設定值不同）
+    pub start: String,
+    /// 實際生效的暫停熱鍵（空字串 = 沒註冊成功）
+    pub pause: String,
+    /// 給使用者看的一句話
+    pub message: String,
+}
+
+impl Default for HotkeyState {
+    fn default() -> Self {
+        Self {
+            ok: false,
+            stop: String::new(),
+            start: String::new(),
+            pause: String::new(),
+            message: "熱鍵尚未註冊".into(),
+        }
+    }
 }
 
 /// 決定視窗左上角：記住的位置若還在工作區內就沿用，否則置中。
@@ -209,6 +241,12 @@ fn on_stop_hotkey(
     if event.state() != ShortcutState::Pressed {
         return;
     }
+    // 低階鉤子也會收到同一顆鍵，這裡去重避免停止被執行兩次
+    trace("[hotkey] 停止熱鍵觸發");
+    if !hotkey_hook::allow(hotkey_hook::Action::Stop) {
+        trace("[hotkey] 停止熱鍵去重，忽略");
+        return;
+    }
     let recording = app.state::<AppState>().recorder.lock().is_some();
     if recording {
         if let Err(e) = commands::stop_recording(app.clone()) {
@@ -230,6 +268,12 @@ fn on_start_hotkey(
     if event.state() != ShortcutState::Pressed {
         return;
     }
+    // 低階鉤子也會收到同一顆鍵，這裡去重
+    trace("[hotkey] 開始熱鍵觸發");
+    if !hotkey_hook::allow(hotkey_hook::Action::Start) {
+        trace("[hotkey] 開始熱鍵去重，忽略");
+        return;
+    }
 
     let config_now = app.state::<AppState>().config.lock().clone();
     let (recording, starting) = {
@@ -243,12 +287,40 @@ fn on_start_hotkey(
         return;
     }
 
+    // 依「目前選定的模式」啟動：全螢幕直接錄、區域跳框選、視窗跳選窗
+    let mode = config_now.record_mode.clone();
     let handle = app.clone();
     std::thread::spawn(move || {
-        if let Err(e) = commands::start_recording(handle, false, config_now) {
+        let result = match mode.as_str() {
+            "area" => commands::start_recording(handle.clone(), true, config_now),
+            "window" => commands::pick_window_to_record(handle.clone()),
+            _ => commands::start_recording(handle.clone(), false, config_now),
+        };
+        if let Err(e) = result {
             log::warn!("開始熱鍵啟動錄影失敗：{e}");
+            trace(&format!("[hotkey] 開始失敗：{e}"));
         }
     });
+}
+
+/// 暫停熱鍵：正在錄影就切換暫停／繼續，沒在錄就完全不理它。
+fn on_pause_hotkey(
+    app: &tauri::AppHandle,
+    _sc: &tauri_plugin_global_shortcut::Shortcut,
+    event: tauri_plugin_global_shortcut::ShortcutEvent,
+) {
+    use tauri_plugin_global_shortcut::ShortcutState;
+    if event.state() != ShortcutState::Pressed {
+        return;
+    }
+    trace("[hotkey] 暫停熱鍵觸發");
+    if !hotkey_hook::allow(hotkey_hook::Action::Pause) {
+        trace("[hotkey] 暫停熱鍵去重，忽略");
+        return;
+    }
+    if let Err(e) = commands::toggle_pause(app.clone()) {
+        trace(&format!("[hotkey] 暫停切換失敗：{e}"));
+    }
 }
 
 /// 重新註冊兩顆全域熱鍵（停止 / 開始錄影）。
@@ -257,7 +329,8 @@ pub fn apply_hotkeys(
     app: &tauri::AppHandle,
     stop: &config::HotkeyDef,
     start: &config::HotkeyDef,
-) -> Result<(config::HotkeyDef, config::HotkeyDef), String> {
+    pause: &config::HotkeyDef,
+) -> Result<(config::HotkeyDef, config::HotkeyDef, config::HotkeyDef), String> {
     use tauri_plugin_global_shortcut::GlobalShortcutExt;
 
     let gs = app.global_shortcut();
@@ -265,18 +338,23 @@ pub fn apply_hotkeys(
     gs.unregister_all().map_err(|e| e.to_string())?;
 
     let stop_shortcut = build_shortcut(stop)?;
-    gs.on_shortcut(stop_shortcut, on_stop_hotkey)
-        .map_err(|e| format!("停止熱鍵註冊失敗（可能被其他程式占用）：{e}"))?;
+    trace(&format!("[hotkey] 註冊停止熱鍵 = {}", stop.label()));
+    gs.on_shortcut(stop_shortcut, on_stop_hotkey).map_err(|e| {
+        trace(&format!("[hotkey] 停止熱鍵失敗 = {}", stop.label()));
+        format!("停止熱鍵註冊失敗（可能被其他程式占用，或同時開了兩份本程式）：{e}")
+    })?;
+    trace(&format!("[hotkey] 停止熱鍵 OK = {}", stop.label()));
 
     // 開始熱鍵候選：使用者設定 → 預設 F10 → 其他安全牌
     let mut candidates: Vec<config::HotkeyDef> = vec![start.clone(), config::HotkeyDef::start_default()];
-    for code in ["F11", "F12", "F8", "F7"] {
+    for code in ["F11", "F12", "F7", "F6"] {
         candidates.push(config::HotkeyDef {
             code: code.into(),
             ..config::HotkeyDef::start_default()
         });
     }
 
+    let mut applied_start: Option<config::HotkeyDef> = None;
     let mut last_err = String::new();
     for cand in candidates {
         // 跟停止熱鍵同一顆 = 一定註冊失敗，直接跳過
@@ -291,14 +369,65 @@ pub fn apply_hotkeys(
             }
         };
         match gs.on_shortcut(shortcut, on_start_hotkey) {
-            Ok(_) => return Ok((stop.clone(), cand)),
-            Err(e) => last_err = e.to_string(),
+            Ok(_) => {
+                if cand != *start {
+                    trace(&format!(
+                        "[hotkey] 開始熱鍵 {} 註冊不了，改用 {}",
+                        start.label(),
+                        cand.label()
+                    ));
+                }
+                trace(&format!("[hotkey] 開始熱鍵 OK = {}", cand.label()));
+                applied_start = Some(cand);
+                break;
+            }
+            Err(e) => {
+                trace(&format!("[hotkey] 開始熱鍵失敗 = {}（{e}）", cand.label()));
+                last_err = e.to_string();
+            }
         }
     }
 
-    Err(format!(
-        "開始熱鍵註冊失敗（可能被其他程式占用）：{last_err}"
-    ))
+    let applied_start = applied_start.ok_or_else(|| {
+        format!("開始熱鍵註冊失敗（可能被其他程式占用，或同時開了兩份本程式）：{last_err}")
+    })?;
+
+    // 暫停熱鍵：註冊失敗不致命（錄影照樣能用），只是沒有暫停快捷
+    let mut pause_candidates: Vec<config::HotkeyDef> =
+        vec![pause.clone(), config::HotkeyDef::pause_default()];
+    for code in ["F7", "F6", "F12", "F5"] {
+        pause_candidates.push(config::HotkeyDef {
+            code: code.into(),
+            ..config::HotkeyDef::pause_default()
+        });
+    }
+    let mut applied_pause = config::HotkeyDef {
+        code: String::new(),
+        ctrl: false,
+        alt: false,
+        shift: false,
+    };
+    for cand in pause_candidates {
+        if cand.code.trim().is_empty() || cand == *stop || cand == applied_start {
+            continue;
+        }
+        let shortcut = match build_shortcut(&cand) {
+            Ok(s) => s,
+            Err(_) => continue,
+        };
+        if gs.on_shortcut(shortcut, on_pause_hotkey).is_ok() {
+            trace(&format!("[hotkey] 暫停熱鍵 OK = {}", cand.label()));
+            applied_pause = cand;
+            break;
+        }
+        trace(&format!("[hotkey] 暫停熱鍵失敗 = {}", cand.label()));
+    }
+    if applied_pause.code.is_empty() {
+        trace("[hotkey] 暫停熱鍵一顆都沒註冊成功");
+    }
+
+    hotkey_hook::update(&applied_start, stop, &applied_pause);
+    Ok((stop.clone(), applied_start, applied_pause))
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -322,6 +451,7 @@ pub fn run() {
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .invoke_handler(tauri::generate_handler![
             commands::get_config,
+            commands::get_hotkey_state,
             commands::save_config,
             commands::pick_video,
             commands::pick_output_dir,
@@ -341,6 +471,10 @@ pub fn run() {
             commands::cancel_roi,
             commands::set_hotkey,
             commands::set_start_hotkey,
+            commands::set_pause_hotkey,
+            commands::toggle_pause,
+            commands::get_record_mode,
+            commands::set_record_mode,
             commands::reset_config,
         ])
         .setup(|app| {
@@ -348,6 +482,7 @@ pub fn run() {
             let saved_pos = cfg.window_pos;
             let hotkey = cfg.hotkey.clone();
             let start_hotkey = cfg.start_hotkey.clone();
+            let pause_hotkey = cfg.pause_hotkey.clone();
 
             app.manage(AppState {
                 app: app.handle().clone(),
@@ -359,6 +494,7 @@ pub fn run() {
                 roi_context: Mutex::new(None),
                 starting: AtomicBool::new(false),
                 roi_opening: AtomicBool::new(false),
+                hotkey_state: Mutex::new(HotkeyState::default()),
             });
 
             if let Some(win) = app.get_webview_window("main") {
@@ -372,20 +508,75 @@ pub fn run() {
                 watch_window_position(&win, app.handle().clone());
             }
 
-            if let Err(e) = apply_hotkeys(app.handle(), &hotkey, &start_hotkey) {
-                log::warn!(
-                    "熱鍵註冊失敗（{} / {}），改用預設 F9 + F10：{e}",
-                    hotkey.label(),
-                    start_hotkey.label()
-                );
-                if let Err(e2) = apply_hotkeys(
-                    app.handle(),
-                    &config::HotkeyDef::default(),
-                    &config::HotkeyDef::start_default(),
-                ) {
-                    log::warn!("連預設熱鍵都註冊不了：{e2}");
+            // 低階鉤子先裝、先套設定值：就算等一下 RegisterHotKey 兩顆都註冊不了，
+            // 全螢幕獨占遊戲那條路還是能按（這就是 8.2 的實質解法）。
+            hotkey_hook::install(app.handle().clone());
+            hotkey_hook::update(&start_hotkey, &hotkey, &pause_hotkey);
+
+            // 熱鍵註冊結果一定要讓使用者看得到：註冊失敗時 RegisterHotKey 只是靜靜
+            // 回 Err，前端沒有提示的話，使用者只會覺得「熱鍵壞了」。
+            let hk = {
+                let first = apply_hotkeys(app.handle(), &hotkey, &start_hotkey, &pause_hotkey);
+                match first {
+                    Ok((s, st, p)) => HotkeyState {
+                        ok: true,
+                        stop: s.label(),
+                        start: st.label(),
+                        pause: p.label(),
+                        message: if p.code.is_empty() {
+                            format!("熱鍵：{} 開始 / {} 停止（暫停鍵沒註冊成功）", st.label(), s.label())
+                        } else {
+                            format!(
+                                "熱鍵：{} 開始 / {} 停止 / {} 暫停",
+                                st.label(),
+                                s.label(),
+                                p.label()
+                            )
+                        },
+                    },
+                    Err(e) => {
+                        log::warn!(
+                            "熱鍵註冊失敗（{} / {}），改用預設 F9 + F10：{e}",
+                            hotkey.label(),
+                            start_hotkey.label()
+                        );
+                        match apply_hotkeys(
+                            app.handle(),
+                            &config::HotkeyDef::default(),
+                            &config::HotkeyDef::start_default(),
+                            &config::HotkeyDef::pause_default(),
+                        ) {
+                            Ok((s, st, p)) => HotkeyState {
+                                ok: false,
+                                stop: s.label(),
+                                start: st.label(),
+                                pause: p.label(),
+                                message: format!(
+                                    "設定的熱鍵被占用，暫時改用 {} 開始 / {} 停止",
+                                    st.label(),
+                                    s.label()
+                                ),
+                            },
+                            Err(e2) => {
+                                log::warn!("連預設熱鍵都註冊不了：{e2}");
+                                HotkeyState {
+                                    ok: false,
+                                    stop: String::new(),
+                                    start: String::new(),
+                                    pause: String::new(),
+                                    message: format!("熱鍵註冊失敗：{e2}"),
+                                }
+                            }
+                        }
+                    }
                 }
-            }
+            };
+            trace(&format!(
+                "[hotkey] 啟動結果 ok={} stop={} start={} pause={} ({})",
+                hk.ok, hk.stop, hk.start, hk.pause, hk.message
+            ));
+            *app.state::<AppState>().hotkey_state.lock() = hk.clone();
+            let _ = app.emit("hotkey-state", hk);
 
             // 開發期驗證用：帶環境變數啟動可直接開框選遮罩
             #[cfg(debug_assertions)]
@@ -412,9 +603,53 @@ pub fn run() {
                                 trace(&format!("[test] start_recording err {e}"));
                                 return;
                             }
-                            std::thread::sleep(std::time::Duration::from_secs(secs));
+                            // 暫停驗證：REC_PAUSE_MS 指定「錄幾秒後暫停」，再過 N 秒自動繼續
+                            if let Ok(pause_after) = std::env::var("AGENTGRID_TEST_PAUSE_AT") {
+                                let at: u64 = pause_after.parse().unwrap_or(1);
+                                let hold: u64 = std::env::var("AGENTGRID_TEST_PAUSE_HOLD")
+                                    .ok()
+                                    .and_then(|s| s.parse().ok())
+                                    .unwrap_or(2);
+                                std::thread::sleep(std::time::Duration::from_secs(at));
+                                trace("[test] 暫停");
+                                let _ = commands::toggle_pause(h.clone());
+                                std::thread::sleep(std::time::Duration::from_secs(hold));
+                                trace("[test] 繼續");
+                                let _ = commands::toggle_pause(h.clone());
+                                std::thread::sleep(std::time::Duration::from_secs(
+                                    secs.saturating_sub(at).saturating_sub(hold),
+                                ));
+                            } else {
+                                std::thread::sleep(std::time::Duration::from_secs(secs));
+                            }
                             if let Err(e) = commands::stop_recording(h) {
                                 trace(&format!("[test] stop_recording err {e}"));
+                            }
+                        });
+                    }
+                    // 自動「視窗」錄影 N 秒（跳過選視窗遮罩，直接指定 hwnd）
+                    if let Ok(hwnd_s) = std::env::var("AGENTGRID_TEST_WINDOW_REC") {
+                        let h = handle.clone();
+                        let hwnd_s = hwnd_s.clone();
+                        let secs: u64 = std::env::var("AGENTGRID_TEST_WIN_SECS")
+                            .ok()
+                            .and_then(|s| s.parse().ok())
+                            .unwrap_or(3);
+                        std::thread::spawn(move || {
+                            let hwnd: i64 = match hwnd_s.parse() {
+                                Ok(v) => v,
+                                Err(_) => {
+                                    trace("[test] window rec: 壞掉的 hwnd");
+                                    return;
+                                }
+                            };
+                            if let Err(e) = commands::start_window_recording(h.clone(), hwnd) {
+                                trace(&format!("[test] window start err {e}"));
+                                return;
+                            }
+                            std::thread::sleep(std::time::Duration::from_secs(secs));
+                            if let Err(e) = commands::stop_recording(h) {
+                                trace(&format!("[test] window stop err {e}"));
                             }
                         });
                     }

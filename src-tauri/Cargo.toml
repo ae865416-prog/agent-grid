@@ -55,6 +55,11 @@ windows = { version = "0.101", features = [
   "Win32_Media_Audio",
 ] }
 
+# windows-capture 2.0.1 的本地副本：只加了 VideoEncoder::set_timestamp_offset()，
+# 讓「暫停」的時間軸補償能在送進 MF 編碼器前就套用（原始 crate 無法自訂時間戳）。
+[patch.crates-io]
+windows-capture = { path = "../vendor/windows-capture" }
+
 [profile.release]
 codegen-units = 1
 lto = true

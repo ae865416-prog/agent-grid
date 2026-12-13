@@ -17,6 +17,8 @@
     recFormat: 'mp4',
     hotkey: { code: 'F9', ctrl: false, alt: false, shift: false },
     startHotkey: { code: 'F10', ctrl: false, alt: false, shift: false },
+    pauseHotkey: { code: 'F8', ctrl: false, alt: false, shift: false },
+    recordMode: 'fullscreen',
     audioSystem: false,
     audioMic: false,
     fps: 1,
@@ -41,6 +43,7 @@
     ...DEFAULTS,
     hotkey: { ...DEFAULTS.hotkey },
     startHotkey: { ...DEFAULTS.startHotkey },
+    pauseHotkey: { ...DEFAULTS.pauseHotkey },
   };
   let currentVideo = null;
   let busy = false;
@@ -172,6 +175,8 @@
       recFormat: $('recFormat').value,
       hotkey: config.hotkey,
       startHotkey: config.startHotkey,
+      pauseHotkey: config.pauseHotkey,
+      recordMode: config.recordMode,
       audioSystem: $('audioSystem').checked,
       audioMic: $('audioMic').checked,
       fps: Number($('fps').value),
@@ -217,6 +222,8 @@
     $('hotkeyBtn').textContent = hotkeyLabel(config.hotkey);
     const startBtn = $('startHotkeyBtn');
     if (startBtn) startBtn.textContent = hotkeyLabel(config.startHotkey);
+    const pauseBtn = $('pauseHotkeyBtn');
+    if (pauseBtn) pauseBtn.textContent = hotkeyLabel(config.pauseHotkey);
   }
 
   function stopCapture() {
@@ -224,6 +231,8 @@
     $('hotkeyBtn').classList.remove('capturing');
     const startBtn = $('startHotkeyBtn');
     if (startBtn) startBtn.classList.remove('capturing');
+    const pauseBtn = $('pauseHotkeyBtn');
+    if (pauseBtn) pauseBtn.classList.remove('capturing');
     renderHotkey();
   }
 
@@ -242,20 +251,24 @@
 
     const target = captureTarget;
     const def = { code, ctrl: !!e.ctrlKey, alt: !!e.altKey, shift: !!e.shiftKey };
+    const cmd =
+      target === 'start' ? 'set_start_hotkey' : target === 'pause' ? 'set_pause_hotkey' : 'set_hotkey';
+    const field =
+      target === 'start' ? 'startHotkey' : target === 'pause' ? 'pauseHotkey' : 'hotkey';
     try {
       if (invoke) {
-        // 後端會回傳實際生效的兩顆鍵（撞鍵時會自動換候選鍵），照它更新顯示
-        const applied = await invoke(target === 'start' ? 'set_start_hotkey' : 'set_hotkey', {
-          hotkey: def,
-        });
+        // 後端會回傳實際生效的三顆鍵（撞鍵時會自動換候選鍵），照它更新顯示
+        const applied = await invoke(cmd, { hotkey: def });
         if (applied?.stop) config.hotkey = applied.stop;
         if (applied?.start) config.startHotkey = applied.start;
+        if (applied?.pause?.code) config.pauseHotkey = applied.pause;
       } else {
-        config[target === 'start' ? 'startHotkey' : 'hotkey'] = def;
+        config[field] = def;
       }
       stopCapture();
-      const which = target === 'start' ? '開始熱鍵' : '停止熱鍵';
-      setStatus(`${which}改成 ${hotkeyLabel(target === 'start' ? config.startHotkey : config.hotkey)}`, 'ok');
+      const which =
+        target === 'start' ? '開始熱鍵' : target === 'pause' ? '暫停熱鍵' : '停止熱鍵';
+      setStatus(`${which}改成 ${hotkeyLabel(config[field])}`, 'ok');
     } catch (err) {
       stopCapture();
       setStatus(String(err), 'err');
@@ -264,11 +277,22 @@
 
   function startHotkeyCapture(target) {
     captureTarget = target;
-    const btn = target === 'start' ? $('startHotkeyBtn') : $('hotkeyBtn');
+    const btn =
+      target === 'start'
+        ? $('startHotkeyBtn')
+        : target === 'pause'
+          ? $('pauseHotkeyBtn')
+          : $('hotkeyBtn');
     if (!btn) return;
     btn.classList.add('capturing');
     btn.textContent = '按下鍵...';
-    setStatus(target === 'start' ? '按下想用的開始錄影熱鍵（Esc 取消）' : '按下想用的停止熱鍵（Esc 取消）');
+    const hint =
+      target === 'start'
+        ? '按下想用的開始錄影熱鍵（Esc 取消）'
+        : target === 'pause'
+          ? '按下想用的暫停熱鍵（Esc 取消）'
+          : '按下想用的停止熱鍵（Esc 取消）';
+    setStatus(hint);
   }
 
   async function resetAll() {
@@ -281,6 +305,7 @@
         ...(fresh || {}),
         hotkey: { ...DEFAULTS.hotkey, ...(fresh?.hotkey || {}) },
         startHotkey: { ...DEFAULTS.startHotkey, ...(fresh?.startHotkey || {}) },
+        pauseHotkey: { ...DEFAULTS.pauseHotkey, ...(fresh?.pauseHotkey || {}) },
       };
       applyConfigToUi();
       setStatus('已還原預設設定');
@@ -416,9 +441,13 @@
     $('progress').classList.toggle('busy', on);
     $('btnConvert').disabled = on || !currentVideo;
     $('btnCancel').disabled = !on;
-    $('btnRecFull').disabled = on;
-    $('btnRecArea').disabled = on;
-    $('btnRecWin').disabled = on;
+    if (!recState.recording) {
+      $('btnRecStart').disabled = on;
+      ['btnModeFull', 'btnModeArea', 'btnModeWin'].forEach((id) => {
+        const el = $(id);
+        if (el) el.disabled = on;
+      });
+    }
     if (text) setStatus(text, on ? '' : undefined);
     if (!on) $('progressBar').style.width = '0%';
   }
@@ -531,6 +560,146 @@
     }
   }
 
+  // ── 模式選擇 / 開始 / 暫停 / 停止 ──────────────────────────
+  const MODE_LABELS = { fullscreen: '全螢幕', area: '框選區域', window: '視窗' };
+  const recState = {
+    recording: false,
+    paused: false,
+    busy: false,
+    /** 錄影真正開始的牆鐘時間 */
+    startedAt: 0,
+    /** 這次暫停開始的牆鐘時間 */
+    pausedAt: 0,
+    /** 累計暫停毫秒（用來算「真正錄了多久」） */
+    pausedTotal: 0,
+  };
+
+  function fmtClock(ms) {
+    const total = Math.max(0, Math.floor(ms / 1000));
+    const m = String(Math.floor(total / 60)).padStart(2, '0');
+    const s = String(total % 60).padStart(2, '0');
+    return m + ':' + s;
+  }
+
+  /** 已錄秒數：錄影中會走，暫停中凍結（都扣掉累計暫停時間） */
+  function recordedMs() {
+    if (!recState.recording) return 0;
+    const now = recState.paused ? recState.pausedAt : Date.now();
+    return now - recState.startedAt - recState.pausedTotal;
+  }
+
+  /** 右上角狀態：待機 / 錄影中（紅點閃） / 已暫停（琥珀色） */
+  function renderCapHint() {
+    const el = $('capHint');
+    if (!el) return;
+    el.classList.toggle('rec-live', recState.recording && !recState.paused);
+    el.classList.toggle('rec-paused', recState.recording && recState.paused);
+    if (!recState.recording) {
+      el.textContent = '硬體加速擷取 · 自動寫入游標';
+    } else if (recState.paused) {
+      const key = hotkeyLabel(config.pauseHotkey);
+      el.textContent = `⏸ 已暫停 ${fmtClock(recordedMs())}（按 ${key} 繼續）`;
+    } else {
+      el.textContent = `● 錄影中 ${fmtClock(recordedMs())}`;
+    }
+  }
+
+  function renderRecState() {
+    const on = recState.recording;
+    const start = $('btnRecStart');
+    const pause = $('btnRecPause');
+    const stop = $('btnRecStop');
+    if (start) {
+      start.disabled = on || recState.busy;
+      start.classList.toggle('recording', on);
+    }
+    if (pause) {
+      pause.disabled = !on || recState.busy;
+      pause.textContent = recState.paused ? '繼續' : '暫停';
+      pause.classList.toggle('paused', recState.paused);
+    }
+    if (stop) stop.disabled = !on || recState.busy;
+    ['btnModeFull', 'btnModeArea', 'btnModeWin'].forEach((id) => {
+      const el = $(id);
+      if (el) el.disabled = on;
+    });
+    renderCapHint();
+  }
+
+  /** 只切換「選定模式」，不會開始錄影。 */
+  async function selectMode(mode) {
+    if (!MODE_LABELS[mode]) return;
+    if (recState.recording) {
+      setStatus('錄影中不能換模式，先停止錄影', 'err');
+      return;
+    }
+    config.recordMode = mode;
+    renderMode();
+    if (invoke) {
+      try {
+        await invoke('set_record_mode', { mode });
+      } catch (e) {
+        setStatus(String(e), 'err');
+        return;
+      }
+    }
+    setStatus(`模式：${MODE_LABELS[mode]}（按開始或熱鍵啟動）`);
+  }
+
+  function renderMode() {
+    const mode = MODE_LABELS[config.recordMode] ? config.recordMode : 'fullscreen';
+    ['btnModeFull', 'btnModeArea', 'btnModeWin'].forEach((id) => {
+      const el = $(id);
+      if (el) el.classList.toggle('active', el.dataset.mode === mode);
+    });
+    const hint = $('recModeHint');
+    if (hint) {
+      hint.textContent =
+        mode === 'area'
+          ? '每次開始都會跳框選'
+          : mode === 'window'
+            ? '開始後滑鼠移到哪個視窗就錄哪個'
+            : '錄整個螢幕';
+    }
+  }
+
+  /** 依選定模式啟動錄影。 */
+  async function startByMode() {
+    const mode = MODE_LABELS[config.recordMode] ? config.recordMode : 'fullscreen';
+    if (mode === 'window') return pickWindowToRecord();
+    return startRecording(mode === 'area');
+  }
+
+  async function togglePause() {
+    if (!invoke || recState.busy) return;
+    // 後端要清 WASAPI 緩衝才會回傳，這段期間鎖住按鈕避免連點競態
+    recState.busy = true;
+    renderRecState();
+    try {
+      await invoke('toggle_pause');
+      // 狀態交由 recording-paused 事件更新（避免兩邊各算一次暫停累計）
+    } catch (e) {
+      setStatus(String(e), 'err');
+    } finally {
+      recState.busy = false;
+      renderRecState();
+    }
+  }
+
+  async function stopRecording() {
+    if (!invoke || recState.busy) return;
+    recState.busy = true;
+    renderRecState();
+    try {
+      await invoke('stop_recording');
+    } catch (e) {
+      setStatus(String(e), 'err');
+    } finally {
+      recState.busy = false;
+      renderRecState();
+    }
+  }
+
   // ── 初始化 ────────────────────────────────────────────────
   function bind() {
     ['recFps', 'recRes', 'recFormat', 'fps', 'grid', 'gridFormat', 'sensitivity'].forEach((id) =>
@@ -577,12 +746,16 @@
     $('btnResetDir').addEventListener('click', resetDir);
     $('btnPickRecDir').addEventListener('click', pickRecDir);
     $('btnResetRecDir').addEventListener('click', resetRecDir);
-    $('btnRecFull').addEventListener('click', () => startRecording(false));
-    $('btnRecArea').addEventListener('click', () => startRecording(true));
-    $('btnRecWin').addEventListener('click', pickWindowToRecord);
+    ['btnModeFull', 'btnModeArea', 'btnModeWin'].forEach((id) =>
+      $(id).addEventListener('click', () => selectMode($(id).dataset.mode))
+    );
+    $('btnRecStart').addEventListener('click', startByMode);
+    $('btnRecPause').addEventListener('click', togglePause);
+    $('btnRecStop').addEventListener('click', stopRecording);
 
     $('hotkeyBtn').addEventListener('click', () => startHotkeyCapture('stop'));
     $('startHotkeyBtn').addEventListener('click', () => startHotkeyCapture('start'));
+    $('pauseHotkeyBtn').addEventListener('click', () => startHotkeyCapture('pause'));
     $('btnResetAll').addEventListener('click', resetAll);
     document.addEventListener('keydown', onHotkeyKeydown, true);
 
@@ -614,6 +787,7 @@
           ...c,
           hotkey: { ...DEFAULTS.hotkey, ...(c.hotkey || {}) },
           startHotkey: { ...DEFAULTS.startHotkey, ...(c.startHotkey || {}) },
+          pauseHotkey: { ...DEFAULTS.pauseHotkey, ...(c.pauseHotkey || {}) },
         };
         if (!Array.isArray(config.roi) || config.roi.length !== 4) config.roi = [0, 0, 1, 1];
       }
@@ -622,8 +796,37 @@
     }
   }
 
+  async function loadHotkeyState() {
+    if (!invoke) return;
+    try {
+      renderHotkeyState(await invoke('get_hotkey_state'));
+    } catch (e) {
+      console.warn('get_hotkey_state failed', e);
+    }
+  }
+
+  // 熱鍵註冊失敗時 RegisterHotKey 只是靜靜回錯誤，前端不講的話
+  // 使用者只會覺得「熱鍵壞了」，所以在按鈕旁邊直接顯示實際生效的鍵。
+  function renderHotkeyState(st) {
+    const el = $('hotkeyState');
+    if (!el) return;
+    if (!st || !st.message) {
+      el.hidden = true;
+      return;
+    }
+    el.hidden = false;
+    el.textContent = st.message;
+    el.classList.toggle('bad', st.ok === false);
+    el.title = st.ok
+      ? '熱鍵已註冊成功，程式沒在前景時也按得到'
+      : '熱鍵沒有正常註冊（可能被其他程式占用，或同時開了兩份本程式）';
+  }
+
   async function listenEvents() {
     if (!T?.event?.listen) return;
+    await T.event.listen('hotkey-state', ({ payload }) => {
+      renderHotkeyState(payload);
+    });
     await T.event.listen('convert-progress', ({ payload }) => {
       if (!payload) return;
       if (typeof payload.percent === 'number') {
@@ -647,12 +850,52 @@
     });
     await T.event.listen('recording-state', ({ payload }) => {
       const on = !!payload?.recording;
-      $('btnRecFull').classList.toggle('recording', on);
-      $('btnRecFull').disabled = on;
-      $('btnRecArea').disabled = on;
-      $('btnConvert').disabled = on || !currentVideo;
-      if (payload?.message) setStatus(payload.message, on ? '' : undefined);
+      if (on && !recState.recording) {
+        // 新的錄影開始：計時歸零
+        recState.startedAt = Date.now();
+        recState.pausedAt = 0;
+        recState.pausedTotal = 0;
+        recState.paused = false;
+      }
+      recState.recording = on;
+      if (!on) {
+        recState.paused = false;
+        recState.pausedAt = 0;
+      }
+      renderRecState();
+      $('btnConvert').disabled = recState.recording || !currentVideo;
+      if (payload?.message) setStatus(payload.message, recState.recording ? '' : undefined);
       if (payload?.videoPath) onVideoPicked(payload.videoPath, '');
+    });
+
+    await T.event.listen('recording-paused', ({ payload }) => {
+      const paused = !!payload?.paused;
+      if (paused && !recState.paused) {
+        recState.pausedAt = Date.now();
+      } else if (!paused && recState.paused) {
+        // 後端有回精確的累計暫停毫秒就以後端為準
+        if (typeof payload?.pausedMs === 'number') {
+          recState.pausedTotal = payload.pausedMs;
+        } else if (recState.pausedAt) {
+          recState.pausedTotal += Date.now() - recState.pausedAt;
+        }
+        recState.pausedAt = 0;
+      }
+      recState.paused = paused;
+      renderRecState();
+      if (payload?.message) {
+        setStatus(
+          paused
+            ? `已暫停（按 ${hotkeyLabel(config.pauseHotkey)} 繼續）`
+            : '繼續錄影'
+        );
+      }
+    });
+
+    await T.event.listen('record-mode', ({ payload }) => {
+      if (!MODE_LABELS[payload]) return;
+      config.recordMode = payload;
+      renderMode();
     });
 
     await T.event.listen('roi-done', ({ payload }) => {
@@ -677,9 +920,9 @@
     });
 
     await T.event.listen('recording-done', ({ payload }) => {
-      $('btnRecFull').disabled = false;
-      $('btnRecArea').disabled = false;
-      $('btnRecFull').classList.remove('recording');
+      recState.recording = false;
+      recState.paused = false;
+      renderRecState();
       if (payload?.ok && payload.videoPath) {
         onVideoPicked(payload.videoPath, '剛錄好的影片', { fromRecording: true });
       } else {
@@ -693,8 +936,15 @@
     bind();
     await loadConfig();
     applyConfigToUi();
+    renderMode();
+    renderRecState();
+    // 錄影中每半秒刷新右上角計時（暫停時數字會凍結）
+    setInterval(() => {
+      if (recState.recording) renderCapHint();
+    }, 500);
     await initDragDrop();
     await listenEvents();
+    await loadHotkeyState();
     setStatus(invoke ? '等待影片...' : '未連上 Tauri 後端');
   }
 

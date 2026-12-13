@@ -48,8 +48,37 @@ html, body {
   white-space: nowrap;
 }
 
-.stop {
+.pause {
+  height: 30px;
+  padding: 0 12px;
+  border: 1px solid #4a4a55;
+  border-radius: 8px;
+  background: #2c2c33;
+  color: #d9d9de;
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
   margin-left: auto;
+}
+.pause:hover:not(:disabled) { background: #35353d; }
+.pause:disabled { opacity: 0.5; cursor: default; }
+
+/* 暫停中：整條變琥珀色，時間凍結 */
+body.paused .dot {
+  background: #ffc857;
+  animation: none;
+}
+body.paused .time { color: #ffc857; }
+body.paused .pause {
+  background: #3a3320;
+  border-color: #8a7433;
+  color: #ffd979;
+}
+
+.stop {
+  margin-left: 0;
   height: 30px;
   padding: 0 12px;
   border: 0;

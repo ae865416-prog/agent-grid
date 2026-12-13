@@ -11,7 +11,7 @@
 //! - 左鍵拖曳框選，放開且範圍 >= 32x32 就開始錄影
 //! - `Esc` 或滑鼠右鍵取消，不啟動錄影、還原主視窗
 
-use std::sync::atomic::{AtomicIsize, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU8, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use parking_lot::Mutex;
@@ -554,6 +554,15 @@ unsafe fn probe_top_window(pt: POINT) -> Option<HWND> {
     }
 }
 
+/// 最近 trace 過的視窗（hover 會在幾顆視窗之間來回跳，只記一顆會一直重印）
+static TRACED_HWNDS: [AtomicIsize; 4] = [
+    AtomicIsize::new(0),
+    AtomicIsize::new(0),
+    AtomicIsize::new(0),
+    AtomicIsize::new(0),
+];
+static TRACED_IDX: AtomicUsize = AtomicUsize::new(0);
+
 /// 不含陰影的精準視窗矩形；DWM 失敗就退回 GetWindowRect。
 unsafe fn frame_bounds(h: HWND) -> Option<RECT> {
     let mut r = RECT::default();
@@ -564,13 +573,36 @@ unsafe fn frame_bounds(h: HWND) -> Option<RECT> {
         std::mem::size_of::<RECT>() as u32,
     );
     if dwm.is_ok() && r.right > r.left && r.bottom > r.top {
+        trace_bounds(h, "dwm", &r);
         return Some(r);
     }
     let mut fb = RECT::default();
     if GetWindowRect(h, &mut fb).is_ok() && fb.right > fb.left && fb.bottom > fb.top {
+        // 這條會含 8~16px 的陰影，紅框看起來就會比視窗大一圈
+        trace_bounds(h, "getwindowrect(fallback)", &fb);
         return Some(fb);
     }
     None
+}
+
+/// 純觀測：把每顆視窗實際拿到的 rect / DPI 記下來，之後才不會憑猜改 8.3。
+/// 只在第一次看到這顆視窗時寫一行。
+unsafe fn trace_bounds(h: HWND, src: &str, r: &RECT) {
+    let key = h.0 as isize;
+    for slot in TRACED_HWNDS.iter() {
+        if slot.load(Ordering::Relaxed) == key {
+            return;
+        }
+    }
+    let idx = TRACED_IDX.fetch_add(1, Ordering::Relaxed) % TRACED_HWNDS.len();
+    TRACED_HWNDS[idx].store(key, Ordering::Relaxed);
+    let dpi = windows::Win32::UI::HiDpi::GetDpiForWindow(h);
+    let (w, ht) = (r.right - r.left, r.bottom - r.top);
+    let title = window_title(h);
+    trace(&format!(
+        "[window] hwnd=0x{key:x} src={src} rect=({},{},{},{}) size={w}x{ht} dpi={dpi} title={title:?}",
+        r.left, r.top, r.right, r.bottom
+    ));
 }
 
 /// UWP 背景／被系統隱藏的視窗會是 cloaked，肉眼看不到但 WindowFromPoint 抓得到。

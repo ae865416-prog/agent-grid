@@ -14,7 +14,7 @@ use std::fs::File;
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const OUT_RATE: u32 = 48_000;
@@ -34,6 +34,40 @@ const WAVE_FORMAT_PCM: u16 = 0x0001;
 const WAVE_FORMAT_IEEE_FLOAT: u16 = 0x0003;
 const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
 
+/// 給錄影流程用的音訊控制把手（跨執行緒操作暫停／清緩衝）。
+#[derive(Clone)]
+pub struct AudioControl {
+    /// 錄影暫停中：完全不 GetBuffer、不寫 WAV（連靜音都不寫）
+    pub paused: Arc<AtomicBool>,
+    /// 要求清空兩路裝置緩衝（恢復前呼叫）
+    pub flush_req: Arc<AtomicBool>,
+    /// 清完了
+    pub flush_ack: Arc<AtomicBool>,
+}
+
+impl AudioControl {
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::Relaxed)
+    }
+
+    pub fn set_paused(&self, on: bool) {
+        self.paused.store(on, Ordering::SeqCst);
+    }
+
+    /// 要求清空緩衝並等它完成（最多 800ms，避免卡住暫停切換）。
+    pub fn flush_blocking(&self) {
+        self.flush_ack.store(false, Ordering::SeqCst);
+        self.flush_req.store(true, Ordering::SeqCst);
+        let deadline = std::time::Instant::now() + Duration::from_millis(800);
+        while !self.flush_ack.load(Ordering::SeqCst) {
+            if std::time::Instant::now() > deadline {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
 /// 音訊擷取器。`stop()`（或 drop）會把 WAV 收尾。
 pub struct AudioMixer {
     stop: Arc<AtomicBool>,
@@ -43,6 +77,17 @@ pub struct AudioMixer {
     pub notes: Vec<String>,
     /// 至少有一路擷取成功
     pub active: bool,
+    /// 暫停／清緩衝的控制把手
+    pub control: AudioControl,
+    /// 第一筆有效 PCM 真正寫進 WAV 的時間點（收尾對齊影格起點用）
+    first_write: Arc<Mutex<Option<std::time::Instant>>>,
+}
+
+impl AudioMixer {
+    /// 音訊時間軸的起點；None = 還沒寫過任何資料。
+    pub fn first_write_at(&self) -> Option<std::time::Instant> {
+        *self.first_write.lock().ok()?
+    }
 }
 
 impl AudioMixer {
@@ -53,8 +98,16 @@ impl AudioMixer {
         let active = Arc::new(AtomicBool::new(false));
         let (tx, rx) = std::sync::mpsc::channel::<Vec<String>>();
 
+        let paused = Arc::new(AtomicBool::new(false));
+        let flush_req = Arc::new(AtomicBool::new(false));
+        let flush_ack = Arc::new(AtomicBool::new(false));
         let stop_thread = stop.clone();
         let active_thread = active.clone();
+        let paused_thread = paused.clone();
+        let flush_req_thread = flush_req.clone();
+        let flush_ack_thread = flush_ack.clone();
+        let first_write: Arc<Mutex<Option<std::time::Instant>>> = Arc::new(Mutex::new(None));
+        let first_write_thread = first_write.clone();
         let wav = wav_path.to_path_buf();
         let handle = std::thread::spawn(move || {
             // COM 與裝置都必須在「實際使用它的那條執行緒」開啟：
@@ -67,7 +120,15 @@ impl AudioMixer {
             if tracks.is_empty() {
                 return;
             }
-            mix_loop(tracks, &wav, &stop_thread);
+            mix_loop(
+                tracks,
+                &wav,
+                &stop_thread,
+                &paused_thread,
+                &flush_req_thread,
+                &flush_ack_thread,
+                &first_write_thread,
+            );
         });
 
         // 等裝置開好（最多 5 秒）才知道哪一路失敗，失敗資訊要顯示給使用者
@@ -81,6 +142,12 @@ impl AudioMixer {
             path: wav_path.to_path_buf(),
             notes,
             active: active.load(Ordering::SeqCst),
+            control: AudioControl {
+                paused,
+                flush_req,
+                flush_ack,
+            },
+            first_write,
         }
     }
 
@@ -127,7 +194,15 @@ fn open_tracks(system: bool, mic: bool, notes: &mut Vec<String>) -> Vec<Track> {
     tracks
 }
 
-fn mix_loop(mut tracks: Vec<Track>, wav: &Path, stop: &AtomicBool) {
+fn mix_loop(
+    mut tracks: Vec<Track>,
+    wav: &Path,
+    stop: &AtomicBool,
+    paused: &AtomicBool,
+    flush_req: &AtomicBool,
+    flush_ack: &AtomicBool,
+    first_write: &Mutex<Option<std::time::Instant>>,
+) {
     let mut writer = match WavWriter::create(wav) {
         Ok(w) => w,
         Err(e) => {
@@ -141,6 +216,24 @@ fn mix_loop(mut tracks: Vec<Track>, wav: &Path, stop: &AtomicBool) {
     let mut pcm: Vec<i16> = Vec::with_capacity(OUT_RATE as usize);
 
     while !stop.load(Ordering::Relaxed) {
+        // 要求清緩衝（恢復前）：把兩路裝置裡積的舊封包全部讀掉丟棄，
+        // 順便把 resampler 的相位歸零，避免恢復瞬間爆音或延遲。
+        if flush_req.swap(false, Ordering::SeqCst) {
+            for (i, t) in tracks.iter_mut().enumerate() {
+                t.flush();
+                pending[i].clear();
+            }
+            flush_ack.store(true, Ordering::SeqCst);
+            continue;
+        }
+
+        // 錄影暫停中：完全不碰 GetBuffer，也不寫任何資料到 WAV（連靜音都不寫），
+        // 用省電的低頻休眠讓 CPU 佔用趨近 0。
+        if paused.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(50));
+            continue;
+        }
+
         for (i, t) in tracks.iter_mut().enumerate() {
             t.pump(&mut pending[i], max_pending);
         }
@@ -167,6 +260,12 @@ fn mix_loop(mut tracks: Vec<Track>, wav: &Path, stop: &AtomicBool) {
             if let Err(e) = writer.write(&pcm) {
                 crate::util::trace(&format!("[audio] 寫 WAV 失敗：{e}"));
                 break;
+            }
+            // 第一筆資料寫進去的瞬間 = 音訊時間軸的 0（收尾要跟影像起點對齊）
+            if let Ok(mut slot) = first_write.lock() {
+                if slot.is_none() {
+                    *slot = Some(std::time::Instant::now());
+                }
             }
         }
 
@@ -284,6 +383,37 @@ impl Track {
                 name,
             })
         }
+    }
+
+    /// 把裝置緩衝裡剩下的封包全部讀掉丟棄，並重設 resampler 相位。
+    ///
+    /// 暫停恢復前一定要做：暫停期間 loopback 仍在累積，不丢掉的話
+    /// 恢復瞬間會先播出「暫停前後混在一起」的舊音訊。
+    fn flush(&mut self) {
+        unsafe {
+            loop {
+                let packet = match self.capture.0.GetNextPacketSize() {
+                    Ok(n) => n,
+                    Err(_) => break,
+                };
+                if packet == 0 {
+                    break;
+                }
+                let mut data: *mut u8 = std::ptr::null_mut();
+                let mut frames: u32 = 0;
+                let mut flags: u32 = 0;
+                if self
+                    .capture
+                    .0
+                    .GetBuffer(&mut data, &mut frames, &mut flags, None, None)
+                    .is_err()
+                {
+                    break;
+                }
+                let _ = self.capture.0.ReleaseBuffer(frames);
+            }
+        }
+        self.resampler.reset();
     }
 
     /// 把目前裝置緩衝區裡的所有封包讀完，轉成 48kHz 立體聲推進 `out`。
@@ -428,6 +558,11 @@ impl Resampler {
         }
         // 保留跨封包的相位，避免每包都從頭開始導致節奏抖動
         self.pos = (pos - (input.len() as f64 - 1.0)).max(0.0);
+    }
+
+    /// 清掉插值相位（暫停恢復前呼叫，避免接續錯位）
+    fn reset(&mut self) {
+        self.pos = 0.0;
     }
 }
 

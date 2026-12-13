@@ -35,6 +35,16 @@ impl HotkeyDef {
         }
     }
 
+    /// 「暫停／繼續」熱鍵的預設值（F8）。
+    pub fn pause_default() -> Self {
+        Self {
+            code: "F8".into(),
+            ctrl: false,
+            alt: false,
+            shift: false,
+        }
+    }
+
     /// 給 UI 顯示用，例如 `Ctrl+Shift+F9`
     pub fn label(&self) -> String {
         let mut parts: Vec<String> = Vec::new();
@@ -79,6 +89,10 @@ pub struct AppConfig {
     pub hotkey: HotkeyDef,
     /// 全域「開始錄影」熱鍵（預設 F10）
     pub start_hotkey: HotkeyDef,
+    /// 全域「暫停／繼續」熱鍵（預設 F8）
+    pub pause_hotkey: HotkeyDef,
+    /// 目前選定的錄影模式："fullscreen" | "area" | "window"
+    pub record_mode: String,
     /// 錄製電腦系統聲音（WASAPI loopback，預設播放裝置）
     pub audio_system: bool,
     /// 錄製麥克風（預設錄音裝置）
@@ -136,6 +150,8 @@ impl Default for AppConfig {
             rec_format: "mp4".into(),
             hotkey: HotkeyDef::default(),
             start_hotkey: HotkeyDef::start_default(),
+            pause_hotkey: HotkeyDef::pause_default(),
+            record_mode: "fullscreen".into(),
             audio_system: false,
             audio_mic: false,
 
@@ -196,6 +212,12 @@ impl AppConfig {
         }
         if self.start_hotkey.code.trim().is_empty() {
             self.start_hotkey = HotkeyDef::start_default();
+        }
+        if self.pause_hotkey.code.trim().is_empty() {
+            self.pause_hotkey = HotkeyDef::pause_default();
+        }
+        if !matches!(self.record_mode.as_str(), "fullscreen" | "area" | "window") {
+            self.record_mode = "fullscreen".into();
         }
 
         // 舊欄位只當相容用，永遠跟兩個新開關保持同步（給舊版程式讀的）
@@ -286,6 +308,10 @@ pub fn parse(text: &str) -> AppConfig {
                 }
                 if raw.get("autoConvertRecording").is_none() {
                     parsed.auto_convert_recording = legacy;
+                }
+                // 舊設定沒有暫停鍵：預設 F8（不能吃 HotkeyDef::default() 的 F9，那會跟停止撞）
+                if raw.get("pauseHotkey").is_none() {
+                    parsed.pause_hotkey = HotkeyDef::pause_default();
                 }
                 parsed
             }

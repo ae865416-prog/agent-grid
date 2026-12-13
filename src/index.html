@@ -31,7 +31,7 @@
       <section class="card">
         <div class="card-head">
           <span>螢幕錄影</span>
-          <span class="card-head-hint">硬體加速擷取 · 自動寫入游標</span>
+          <span class="card-head-hint" id="capHint">硬體加速擷取 · 自動寫入游標</span>
         </div>
         <div class="row wrap">
           <div class="field">
@@ -66,21 +66,25 @@
           <label class="chk"><input type="checkbox" id="audioMic"><span class="box"></span>錄製麥克風</label>
           <span class="note">都不勾 = 純影像（無音軌）</span>
         </div>
-        <div class="row rec-btns">
-          <button class="btn rec" id="btnRecFull"><span class="rec-dot"></span>錄製全螢幕</button>
-          <button class="btn rec alt" id="btnRecArea">
-            <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M4 8V6a2 2 0 0 1 2-2h2M16 4h2a2 2 0 0 1 2 2v2M20 16v2a2 2 0 0 1-2 2h-2M8 20H6a2 2 0 0 1-2-2v-2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
-            框選區域錄影
-          </button>
-          <button class="btn rec alt" id="btnRecWin">
-            <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><rect x="3" y="5" width="18" height="15" rx="2" fill="none" stroke="currentColor" stroke-width="2"/><path d="M3 9.5h18" stroke="currentColor" stroke-width="2"/><circle cx="6" cy="7.2" r="1" fill="currentColor"/></svg>
-            視窗錄影
-          </button>
+        <div class="row rec-modes">
+          <span class="rec-modes-label">錄影模式</span>
+          <button class="btn mode" id="btnModeFull" data-mode="fullscreen" title="錄整個螢幕">全螢幕</button>
+          <button class="btn mode" id="btnModeArea" data-mode="area" title="錄一小塊區域（每次開始都會重新框選）">框選區域</button>
+          <button class="btn mode" id="btnModeWin" data-mode="window" title="滑鼠移到哪個視窗就錄哪個">視窗</button>
+          <span class="note" id="recModeHint">選好模式，再按開始或熱鍵</span>
+        </div>
+        <div class="row rec-actions">
+          <button class="btn rec" id="btnRecStart"><span class="rec-dot"></span>開始錄影</button>
+          <button class="btn" id="btnRecPause" disabled>暫停</button>
+          <button class="btn alt" id="btnRecStop" disabled>停止</button>
           <span class="hotkey-group">
-            <span class="hotkey-label">停止熱鍵</span>
+            <span class="hotkey-label">停止</span>
             <button class="btn mini hotkey" id="hotkeyBtn" title="點一下，然後按下想用的鍵（Esc 取消）">F9</button>
-            <span class="hotkey-label">開始熱鍵</span>
+            <span class="hotkey-label">開始</span>
             <button class="btn mini hotkey" id="startHotkeyBtn" title="點一下，然後按下想用的鍵（Esc 取消）">F10</button>
+            <span class="hotkey-label">暫停</span>
+            <button class="btn mini hotkey" id="pauseHotkeyBtn" title="點一下，然後按下想用的鍵（Esc 取消）">F8</button>
+            <span class="hotkey-state" id="hotkeyState" hidden></span>
           </span>
         </div>
       </section>

@@ -336,6 +336,48 @@ html, body {
 @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.25; } }
 
 .rec-btns { gap: 12px; margin-top: 14px; flex-wrap: wrap; row-gap: 10px; }
+
+/* 三個模式只是「選定」，按下去不會開始錄影 */
+.rec-modes { gap: 8px; margin-top: 14px; align-items: center; flex-wrap: wrap; }
+.rec-modes-label { color: var(--faint); font-size: 12px; margin-right: 2px; }
+.btn.mode {
+  background: #2a2a31;
+  border-color: #3c3c45;
+  color: var(--txt);
+  padding: 7px 16px;
+}
+.btn.mode:hover:not(:disabled) { background: #33333b; }
+.btn.mode.active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: #ffd7dd;
+  box-shadow: inset 0 0 0 1px rgba(255, 92, 122, 0.35);
+}
+.btn.mode:disabled { opacity: 0.55; }
+
+/* 右上角狀態：錄影中（紅）／暫停中（琥珀） */
+.card-head-hint.rec-live {
+  color: #ff6b81;
+  font-weight: 600;
+  animation: rec-blink 1.2s ease-in-out infinite;
+}
+.card-head-hint.rec-paused {
+  color: #ffc857;
+  font-weight: 600;
+}
+@keyframes rec-blink {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.45; }
+}
+
+/* 開始 / 暫停 / 停止 */
+.rec-actions { gap: 12px; margin-top: 12px; flex-wrap: wrap; row-gap: 10px; align-items: center; }
+.btn.paused {
+  background: #3a3320;
+  border-color: #8a7433;
+  color: #ffd979;
+}
+
 /* 兩顆熱鍵綁成一組，換行時不會被拆散 */
 .hotkey-group { display: inline-flex; align-items: center; gap: 8px; }
 .hotkey-label { color: var(--faint); font-size: 12px; }
@@ -354,6 +396,15 @@ html, body {
   border-color: var(--accent);
   color: #ffb3bd;
 }
+
+/* 熱鍵註冊結果：註冊失敗時一定要看得到，不然只會覺得熱鍵壞了 */
+.hotkey-state {
+  color: var(--faint);
+  font-size: 12px;
+  line-height: 1.3;
+}
+.hotkey-state.bad { color: #ffb36b; }
+.hotkey-state[hidden] { display: none; }
 
 /* 設定頁尾 */
 .settings-foot {
