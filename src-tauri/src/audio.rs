@@ -215,6 +215,12 @@ fn mix_loop(
     let max_pending = (OUT_RATE * 2) as usize; // 單路最多積 2 秒，避免某路停擺時記憶體爆掉
     let mut pcm: Vec<i16> = Vec::with_capacity(OUT_RATE as usize);
 
+    // 音量條：每一路是系統聲還是麥克風，以及節流用的計時
+    let sys_flags: Vec<bool> = tracks.iter().map(|t| t.is_system).collect();
+    let mut last_level = std::time::Instant::now();
+    let mut emitted_sys = 0u8;
+    let mut emitted_mic = 0u8;
+
     while !stop.load(Ordering::Relaxed) {
         // 要求清緩衝（恢復前）：把兩路裝置裡積的舊封包全部讀掉丟棄，
         // 順便把 resampler 的相位歸零，避免恢復瞬間爆音或延遲。
@@ -228,8 +234,13 @@ fn mix_loop(
         }
 
         // 錄影暫停中：完全不碰 GetBuffer，也不寫任何資料到 WAV（連靜音都不寫），
-        // 用省電的低頻休眠讓 CPU 佔用趨近 0。
+        // 用省電的低頻休眠讓 CPU 佔用趨近 0。音量條同時歸零。
         if paused.load(Ordering::Relaxed) {
+            if emitted_sys != 0 || emitted_mic != 0 {
+                emitted_sys = 0;
+                emitted_mic = 0;
+                crate::emit_audio_levels(0, 0);
+            }
             std::thread::sleep(Duration::from_millis(50));
             continue;
         }
@@ -242,13 +253,23 @@ fn mix_loop(
         if n > 0 {
             pcm.clear();
             let lanes = pending.len() as f32;
+            let mut sys_peak = 0.0f32;
+            let mut mic_peak = 0.0f32;
             for _ in 0..n {
                 let mut l = 0.0f32;
                 let mut r = 0.0f32;
-                for q in pending.iter_mut() {
+                for (i, q) in pending.iter_mut().enumerate() {
                     if let Some((a, b)) = q.pop_front() {
                         l += a;
                         r += b;
+                        let mag = a.abs().max(b.abs());
+                        if sys_flags[i] {
+                            if mag > sys_peak {
+                                sys_peak = mag;
+                            }
+                        } else if mag > mic_peak {
+                            mic_peak = mag;
+                        }
                     }
                 }
                 // 多路相加除以路數，避免 clipping
@@ -267,16 +288,149 @@ fn mix_loop(
                     *slot = Some(std::time::Instant::now());
                 }
             }
+
+            // 音量條：25fps 節流，避免每 10ms 就噴一次 IPC
+            if last_level.elapsed() >= Duration::from_millis(40) {
+                emitted_sys = peak_to_percent(sys_peak);
+                emitted_mic = peak_to_percent(mic_peak);
+                crate::emit_audio_levels(emitted_sys, emitted_mic);
+                last_level = std::time::Instant::now();
+            }
         }
 
         std::thread::sleep(Duration::from_millis(10));
     }
+
+    crate::emit_audio_levels(0, 0);
 
     for t in tracks.iter_mut() {
         t.close();
     }
     if let Err(e) = writer.finish() {
         crate::util::trace(&format!("[audio] 收尾 WAV 失敗：{e}"));
+    }
+}
+
+/// 峰值（線性 0~1）→ VU 條百分比（-60dB ~ 0dB 映射到 0~100）。
+fn peak_to_percent(peak: f32) -> u8 {
+    if peak <= 1e-5 {
+        return 0;
+    }
+    let db = 20.0 * peak.clamp(1e-5, 1.0).log10();
+    (((db + 60.0) / 60.0) * 100.0).clamp(0.0, 100.0).round() as u8
+}
+
+// ── 待機預覽監聽（只讀峰值、不寫 WAV）──────────────────────
+
+/// 待機時的音量監聽器：勾了系統聲或麥克風就先開 WASAPI 讀峰值，
+/// 讓音量條在按下錄影之前就能確認有沒有收到聲音。
+pub struct AudioMonitor {
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl AudioMonitor {
+    pub fn start(system: bool, mic: bool) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let handle = std::thread::spawn(move || {
+            // COM 與裝置都要在這條執行緒開（同 mix_loop 的理由）
+            let mut notes = Vec::new();
+            let tracks = open_tracks(system, mic, &mut notes);
+            for n in &notes {
+                crate::util::trace(&format!("[audio] 監聽：{n}"));
+            }
+            if tracks.is_empty() {
+                return;
+            }
+            monitor_loop(tracks, &flag);
+        });
+        Self {
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    pub fn stop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for AudioMonitor {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// 跟 mix_loop 一樣是 10ms 一輪，但讀到的資料直接丟掉，只留每 40ms 的最大峰值。
+fn monitor_loop(mut tracks: Vec<Track>, stop: &AtomicBool) {
+    let sys_flags: Vec<bool> = tracks.iter().map(|t| t.is_system).collect();
+    let mut pending: Vec<VecDeque<(f32, f32)>> = tracks.iter().map(|_| VecDeque::new()).collect();
+    let max_pending = (OUT_RATE * 2) as usize;
+    let mut last_level = std::time::Instant::now();
+
+    while !stop.load(Ordering::Relaxed) {
+        for (i, t) in tracks.iter_mut().enumerate() {
+            t.pump(&mut pending[i], max_pending);
+        }
+
+        let mut sys_peak = 0.0f32;
+        let mut mic_peak = 0.0f32;
+        for (i, q) in pending.iter_mut().enumerate() {
+            let mut peak = 0.0f32;
+            while let Some((a, b)) = q.pop_front() {
+                peak = peak.max(a.abs()).max(b.abs());
+            }
+            if sys_flags[i] {
+                if peak > sys_peak {
+                    sys_peak = peak;
+                }
+            } else if peak > mic_peak {
+                mic_peak = peak;
+            }
+        }
+
+        if last_level.elapsed() >= Duration::from_millis(40) {
+            crate::emit_audio_levels(peak_to_percent(sys_peak), peak_to_percent(mic_peak));
+            last_level = std::time::Instant::now();
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    crate::emit_audio_levels(0, 0);
+    for t in tracks.iter_mut() {
+        t.close();
+    }
+}
+
+/// 全域只留一份監聽器（設定變更時整個重建最單純）。
+static MONITOR: Mutex<Option<AudioMonitor>> = Mutex::new(None);
+
+/// 依勾選狀態開關待機監聽；兩者都沒勾就收掉，音量條歸零。
+pub fn set_monitor(system: bool, mic: bool) {
+    let Ok(mut guard) = MONITOR.lock() else {
+        return;
+    };
+    if let Some(mut old) = guard.take() {
+        old.stop();
+    }
+    if !system && !mic {
+        crate::emit_audio_levels(0, 0);
+        return;
+    }
+    *guard = Some(AudioMonitor::start(system, mic));
+}
+
+/// 錄影要用 WASAPI，先讓出裝置（監聽器會關掉裝置控制項）。
+pub fn stop_monitor() {
+    let Ok(mut guard) = MONITOR.lock() else {
+        return;
+    };
+    if let Some(mut old) = guard.take() {
+        old.stop();
     }
 }
 
@@ -292,6 +446,8 @@ struct Track {
     client: Sendable<IAudioClient>,
     capture: Sendable<IAudioCaptureClient>,
     channels: usize,
+    /// true = 系統聲音（loopback），false = 麥克風；音量條要靠它分軌顯示
+    is_system: bool,
     /// 原始取樣率（只拿來寫 trace，實際轉換由 Resampler 負責）
     #[allow(dead_code)]
     rate: u32,
@@ -376,6 +532,7 @@ impl Track {
                 client: Sendable(client),
                 capture: Sendable(capture),
                 channels,
+                is_system: loopback,
                 rate,
                 bits,
                 is_float,

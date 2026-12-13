@@ -786,6 +786,8 @@ fn start_full_flow(app: &AppHandle, config: &AppConfig) -> Result<(), String> {
 /// 音訊一律先錄成跟影片同名的 `.wav`，停止後再 `-c:v copy -c:a aac` 合併；
 /// 這樣全螢幕（MF）與區域（ffmpeg）兩條管線可以共用同一套邏輯。
 fn start_audio(config: &AppConfig, raw_video: &std::path::Path) -> Option<crate::audio::AudioMixer> {
+    // 擷取要用裝置，先把待機監聽關掉（不然同一支裝置會有兩個 client 搶緩衝）
+    crate::audio::stop_monitor();
     if !config.audio_system && !config.audio_mic {
         return None;
     }
@@ -1234,9 +1236,27 @@ pub fn stop_recording(app: AppHandle) -> Result<(), String> {
             Err(e) => serde_json::json!({ "ok": false, "message": e.to_string() }),
         };
         let _ = handle.emit("recording-done", payload);
+
+        // 錄影結束：把待機音量監聽還回來（依目前的勾選設定）
+        let st = handle.state::<AppState>();
+        let cfg = st.config.lock().clone();
+        crate::audio::set_monitor(cfg.audio_system, cfg.audio_mic);
     });
 
     Ok(())
+}
+
+/// 開關待機音量監聽（前端勾選變更時呼叫）。錄影中一律忽略：
+/// 裝置正在給擷取用，不要搶回來重開。
+#[tauri::command]
+pub fn set_audio_monitor(app: AppHandle, system: bool, mic: bool) {
+    let st = app.state::<AppState>();
+    let recording = st.recorder.lock().is_some();
+    drop(st);
+    if recording {
+        return;
+    }
+    crate::audio::set_monitor(system, mic);
 }
 
 /// 收尾：停掉擷取 → 依設定 remux / 轉檔 → 回傳 (最終檔路徑, 給使用者看的提示)

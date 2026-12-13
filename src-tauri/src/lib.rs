@@ -16,6 +16,19 @@ pub use util::VideoPicked;
 use std::sync::{atomic::AtomicBool, Arc};
 use std::time::Instant;
 
+/// 音量條事件的全域出口：audio 模組沒有 AppHandle，統一從這裡發。
+static AUDIO_APP: std::sync::OnceLock<tauri::AppHandle> = std::sync::OnceLock::new();
+
+/// 把目前兩路音訊峰值（0~100）推給前端；每 40ms 最多一次。
+pub fn emit_audio_levels(system: u8, mic: u8) {
+    if let Some(app) = AUDIO_APP.get() {
+        let _ = app.emit(
+            "audio-levels",
+            serde_json::json!({ "system": system, "mic": mic }),
+        );
+    }
+}
+
 use parking_lot::Mutex;
 use tauri::{Emitter, Manager};
 use util::trace;
@@ -478,6 +491,7 @@ pub fn run() {
             commands::set_pause_hotkey,
             commands::toggle_pause,
             commands::set_recbar_mode,
+            commands::set_audio_monitor,
             commands::get_record_mode,
             commands::set_record_mode,
             commands::reset_config,
@@ -512,6 +526,8 @@ pub fn run() {
                 });
                 watch_window_position(&win, app.handle().clone());
             }
+
+            let _ = AUDIO_APP.set(app.handle().clone());
 
             // 通知區域圖示：待機 / 錄影 / 暫停三態，tooltip 順便顯示累計時間。
             if let Err(e) = tray::setup(app.handle()) {
@@ -610,6 +626,19 @@ pub fn run() {
                     }
                     if std::env::var("AGENTGRID_TEST_RECBAR").is_ok() {
                         let _ = commands::show_recbar(&handle);
+                    }
+                    // 開發驗證用：自動開始錄影，幾秒後停止（驗錄影中的音量條）
+                    if std::env::var("AGENTGRID_TEST_RECORD").is_ok() {
+                        let h = handle.clone();
+                        std::thread::spawn(move || {
+                            std::thread::sleep(std::time::Duration::from_millis(2500));
+                            let cfg = h.state::<AppState>().config.lock().clone();
+                            trace("[test] 自動開始錄影");
+                            let _ = commands::start_recording(h.clone(), false, cfg);
+                            std::thread::sleep(std::time::Duration::from_millis(9000));
+                            trace("[test] 自動停止錄影");
+                            let _ = commands::stop_recording(h.clone());
+                        });
                     }
                     // 開發驗證用：直接餵一支影片給前端（走跟「錄影完成」同一條事件）
                     if let Ok(vp) = std::env::var("AGENTGRID_TEST_VIDEO") {

@@ -12,10 +12,10 @@
       {
         "label": "main",
         "title": "螢幕錄影 ➔ AI 網格大圖",
-        "width": 980,
-        "height": 640,
+        "width": 960,
+        "height": 530,
         "minWidth": 860,
-        "minHeight": 580,
+        "minHeight": 500,
         "resizable": true,
         "maximizable": false,
         "fullscreen": false,

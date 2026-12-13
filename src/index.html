@@ -104,7 +104,7 @@
         <div class="row inline wrap">
           <label class="chk"><input type="checkbox" id="audioSystem"><span class="box"></span>電腦系統聲音</label>
           <label class="chk"><input type="checkbox" id="audioMic"><span class="box"></span>麥克風</label>
-          <span class="hint-dot" data-tip="兩個都不勾就是純影像（沒有音軌）">(?)</span>
+          <span class="hint-dot" data-tip="兩個都不勾就是純影像（沒有音軌）">?</span>
         </div>
 
         <div class="row modes">
@@ -118,18 +118,29 @@
         </div>
 
         <div class="row rec-actions">
-          <button class="btn rec" id="btnRecStart"><span class="rec-dot"></span>開始錄影<kbd id="kbdStart">F8</kbd></button>
-          <button class="btn" id="btnRecPause" disabled><span id="pauseLabel">暫停</span><kbd id="kbdPause">F9</kbd></button>
-          <button class="btn alt" id="btnRecStop" disabled>停止<kbd id="kbdStop">F10</kbd></button>
-          <span class="hotkey-group">
-            <span class="hotkey-label">開始</span>
-            <button class="btn mini hotkey" id="startHotkeyBtn" title="點一下可重新指定（Esc 取消）">F8</button>
-            <span class="hotkey-label">暫停</span>
-            <button class="btn mini hotkey" id="pauseHotkeyBtn" title="點一下可重新指定（Esc 取消）">F9</button>
-            <span class="hotkey-label">停止</span>
-            <button class="btn mini hotkey" id="hotkeyBtn" title="點一下可重新指定（Esc 取消）">F10</button>
-            <span class="hotkey-state" id="hotkeyState" hidden></span>
-          </span>
+          <button class="btn rec" id="btnRecStart"><span class="rec-dot"></span>開始錄影<kbd class="keycap" id="kbdStart" title="點一下可改鍵">F8</kbd></button>
+          <button class="btn" id="btnRecPause" disabled><span id="pauseLabel">暫停</span><kbd class="keycap" id="kbdPause" title="點一下可改鍵">F9</kbd></button>
+          <button class="btn alt" id="btnRecStop" disabled>停止<kbd class="keycap" id="kbdStop" title="點一下可改鍵">F10</kbd></button>
+        </div>
+
+        <div class="meters">
+          <div class="meter-row" id="meterSysRow">
+            <span class="meter-icon">🔊</span>
+            <span class="meter-label">SYS</span>
+            <div class="meter-track">
+              <div class="meter-gradient"></div>
+              <div class="meter-shade" id="meterSysShade"></div>
+            </div>
+          </div>
+          <div class="meter-row" id="meterMicRow">
+            <span class="meter-icon">🎤</span>
+            <span class="meter-label">MIC</span>
+            <div class="meter-track">
+              <div class="meter-gradient"></div>
+              <div class="meter-shade" id="meterMicShade"></div>
+            </div>
+          </div>
+          <span class="hotkey-state" id="hotkeyState" hidden></span>
         </div>
         <p class="cap-hint" id="capHint">硬體加速擷取 · 自動寫入游標</p>
       </section>
@@ -178,7 +189,7 @@
               <option value="1.5">低 (1.5%)</option>
             </select>
           </div>
-          <span class="hint-dot" data-tip="灰階色差大於 8 的像素，要佔全畫面多少比例才算「有變化」；比例愈高愈不容易保留畫面。">(?)</span>
+          <span class="hint-dot" data-tip="灰階色差大於 8 的像素，要佔全畫面多少比例才算「有變化」；比例愈高愈不容易保留畫面。">?</span>
         </div>
 
         <div class="row inline wrap">
@@ -195,7 +206,7 @@
 
         <div class="row inline wrap">
           <label class="chk"><input type="checkbox" id="nativePaste"><span class="box"></span>原生 100% 解析度拼貼</label>
-          <span class="hint-dot" id="nativeHint" hidden data-tip=""></span>
+          <span class="hint-dot" id="nativeHint" hidden data-tip="">?</span>
           <label class="chk"><input type="checkbox" id="exportRawFrames"><span class="box"></span>同時匯出單幀原圖</label>
         </div>
 

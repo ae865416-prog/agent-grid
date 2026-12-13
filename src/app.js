@@ -4,6 +4,14 @@
 (() => {
   'use strict';
 
+  // 前端出錯至少留一行在 console，不然 WebView 裡什麼都看不到
+  window.addEventListener('error', (e) => {
+    console.error('[ui] uncaught', e.message);
+  });
+  window.addEventListener('unhandledrejection', (e) => {
+    console.error('[ui] unhandled rejection', e.reason);
+  });
+
   const T = window.__TAURI__;
   const invoke = T?.core?.invoke?.bind(T.core);
 
@@ -226,20 +234,20 @@
 
   function renderHotkey() {
     if (captureTarget) return;
-    $('hotkeyBtn').textContent = hotkeyLabel(config.hotkey);
-    const startBtn = $('startHotkeyBtn');
-    if (startBtn) startBtn.textContent = hotkeyLabel(config.startHotkey);
-    const pauseBtn = $('pauseHotkeyBtn');
-    if (pauseBtn) pauseBtn.textContent = hotkeyLabel(config.pauseHotkey);
+    updateKeycaps();
+  }
+
+  function keycapOf(target) {
+    if (target === 'start') return $('kbdStart');
+    if (target === 'pause') return $('kbdPause');
+    return $('kbdStop');
   }
 
   function stopCapture() {
     captureTarget = null;
-    $('hotkeyBtn').classList.remove('capturing');
-    const startBtn = $('startHotkeyBtn');
-    if (startBtn) startBtn.classList.remove('capturing');
-    const pauseBtn = $('pauseHotkeyBtn');
-    if (pauseBtn) pauseBtn.classList.remove('capturing');
+    document
+      .querySelectorAll('kbd.keycap.capturing')
+      .forEach((el) => el.classList.remove('capturing'));
     renderHotkey();
   }
 
@@ -285,15 +293,10 @@
 
   function startHotkeyCapture(target) {
     captureTarget = target;
-    const btn =
-      target === 'start'
-        ? $('startHotkeyBtn')
-        : target === 'pause'
-          ? $('pauseHotkeyBtn')
-          : $('hotkeyBtn');
-    if (!btn) return;
-    btn.classList.add('capturing');
-    btn.textContent = '按下鍵...';
+    const cap = keycapOf(target);
+    if (!cap) return;
+    cap.classList.add('capturing');
+    cap.textContent = '按鍵…';
     const hint =
       target === 'start'
         ? '按下想用的開始錄影熱鍵（Esc 取消）'
@@ -824,9 +827,24 @@
     $('btnRecPause').addEventListener('click', togglePause);
     $('btnRecStop').addEventListener('click', stopRecording);
 
-    $('hotkeyBtn').addEventListener('click', () => startHotkeyCapture('stop'));
-    $('startHotkeyBtn').addEventListener('click', () => startHotkeyCapture('start'));
-    $('pauseHotkeyBtn').addEventListener('click', () => startHotkeyCapture('pause'));
+    // 熱鍵改鍵：直接點按鈕上的 keycap 徽章（按鈕本身是開始/暫停/停止，要擋掉冒泡）
+    [
+      ['kbdStart', 'start'],
+      ['kbdPause', 'pause'],
+      ['kbdStop', 'stop'],
+    ].forEach(([id, target]) => {
+      const el = $(id);
+      if (!el) return;
+      el.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        startHotkeyCapture(target);
+      });
+    });
+    ['audioSystem', 'audioMic'].forEach((id) => {
+      const el = $(id);
+      if (el) el.addEventListener('change', syncAudioMonitor);
+    });
     $('btnResetAll').addEventListener('click', resetAll);
     document.addEventListener('keydown', onHotkeyKeydown, true);
 
@@ -989,6 +1007,10 @@
       setStatus('在彈出的視窗裡拖曳框出要保留的範圍');
     });
 
+    await T.event.listen('audio-levels', ({ payload }) => {
+      renderMeters(payload);
+    });
+
     await T.event.listen('recording-done', ({ payload }) => {
       recState.recording = false;
       recState.paused = false;
@@ -1000,6 +1022,42 @@
         $('btnConvert').disabled = !currentVideo;
       }
     });
+  }
+
+  // ── 音量條 ────────────────────────────────────────────────
+  function renderMeters(levels) {
+    const sys = Math.max(0, Math.min(100, Number(levels?.system) || 0));
+    const mic = Math.max(0, Math.min(100, Number(levels?.mic) || 0));
+    const sysShade = $('meterSysShade');
+    const micShade = $('meterMicShade');
+    if (sysShade) sysShade.style.left = sys + '%';
+    if (micShade) micShade.style.left = mic + '%';
+  }
+
+  /** 沒勾的音軌整條變淡（後端也不會開那一軌） */
+  function renderMeterAvailability() {
+    const sysOn = !!$('audioSystem')?.checked;
+    const micOn = !!$('audioMic')?.checked;
+    $('meterSysRow')?.classList.toggle('off', !sysOn);
+    $('meterMicRow')?.classList.toggle('off', !micOn);
+    if (!sysOn) {
+      const s = $('meterSysShade');
+      if (s) s.style.left = '100%';
+    }
+    if (!micOn) {
+      const s = $('meterMicShade');
+      if (s) s.style.left = '100%';
+    }
+  }
+
+  /** 勾選變更 → 請後端開/關待機監聽（錄影中後端會自己忽略） */
+  function syncAudioMonitor() {
+    renderMeterAvailability();
+    if (!invoke) return;
+    invoke('set_audio_monitor', {
+      system: !!$('audioSystem')?.checked,
+      mic: !!$('audioMic')?.checked,
+    }).catch(() => {});
   }
 
   // ── 右欄分段切換（錄影 / 網格）───────────────────────────
@@ -1056,6 +1114,7 @@
     await listenEvents();
     await loadHotkeyState();
     updateKeycaps();
+    syncAudioMonitor();
     setStatus(invoke ? '等待影片...' : '未連上 Tauri 後端');
   }
 

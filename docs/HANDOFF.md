@@ -104,6 +104,29 @@ cargo build --offline           # 前端改動會自動重新嵌入（build.rs �
 
 - 截自家視窗千萬別用一般截圖：用 `PrintWindow(hwnd, hdc, PW_RENDERFULLCONTENT=2)` 才不會被其他視窗蓋住。
 - 選檔對話框自動化：`Set-Clipboard` 放好影片路徑 → 點 dropzone → 找到 `#32770` 對話框 → Ctrl+V、Enter。
+## 本階段已完成（2026-12-13 晚）：即時音量條 + 版面精修
+
+### 6. 即時音量條（System / Mic）
+
+- 峰值換算只有一份：`audio::peak_to_percent()`，把線性峰值對應到 -60dB~0dB → 0~100。
+- **錄影中**：`mix_loop` 每 40ms 把兩路峰值 emit `audio-levels {system, mic}`；暫停與收尾會補一次 `(0,0)`。
+- **待機預覽**：`AudioMonitor` 開 WASAPI 讀峰值但**不寫 WAV**，前端 `set_audio_monitor` 依勾選開關；
+  `start_audio()` 會先 `stop_monitor()` 讓出裝置，錄影結束再依設定接回來（錄影中前端呼叫會被忽略）。
+- 前端兩條軌道是「固定漸層 + 遮罩」：漸層貼在整條軌道上，遮罩從目前音量往右蓋，
+  所以低音量只會看到綠色、過 70% 才轉黃、接近滿格才紅。未勾選的音軌整條半透明。
+
+### 7. 版面精修（依 2026-12-13 需求）
+
+- 視窗 `960×530`（最小 860×500）。
+- 左欄媒體卡 `flex: 1; min-height: 220px`、右欄面板 `flex: 1`，兩邊都撐滿不再留大片空白。
+- 所有 `(?)` 徽章都有 `?` 字（`#9ca3af`）；tooltip 改成**向上**彈出、面板拿掉 `overflow: hidden`，不再被裁切。
+- 「開始 / 暫停 / 停止」右側那排重複熱鍵列已刪除；要改鍵直接點按鈕上的 keycap 徽章。
+- 注意：作者樣式（`display:flex`）會蓋掉 `[hidden]`，`styles.css` 已加 `[hidden]{display:none!important}`。
+
+### 開發用環境變數（僅 debug 版）
+
+- `AGENTGRID_TEST_VIDEO=<影片路徑>`：啟動後直接餵一支影片給前端（驗預覽）。
+- `AGENTGRID_TEST_RECORD=1`：啟動 2.5 秒後自動錄影、9 秒後停止（驗錄影中音量條）。
 ## 下一步
 
 - 等風看過新版雙欄介面的間距與比例（`.panel` 目前是高度自適應，右欄下方刻意留白）。

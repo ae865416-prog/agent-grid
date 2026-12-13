@@ -17,6 +17,9 @@
 
 * { box-sizing: border-box; }
 
+/* 作者樣式（display: flex 等）會蓋掉 UA 的 [hidden]，這裡強制讓 hidden 真的消失 */
+[hidden] { display: none !important; }
+
 html, body {
   margin: 0;
   padding: 0;
@@ -66,8 +69,7 @@ html, body {
 .media {
   position: relative;
   flex: 1 1 auto;
-  min-height: 170px;
-  max-height: 330px;
+  min-height: 220px;
   border-radius: var(--radius);
   border: 1px dashed #3a3a46;
   background: #121216;
@@ -313,10 +315,11 @@ html, body {
 .seg:hover:not(.active) { color: #d3d3dc; }
 
 /* 面板 */
-.panels { flex: 0 0 auto; min-height: 0; }
+.panels { flex: 1 1 auto; min-height: 0; display: flex; }
 
 .panel {
-  height: auto;
+  flex: 1 1 auto;
+  min-height: 0;
   display: flex;
   flex-direction: column;
   gap: 11px;
@@ -324,7 +327,6 @@ html, body {
   border-radius: var(--radius);
   background: var(--surface);
   border: 1px solid var(--line);
-  overflow: hidden;
 }
 
 .panel[hidden] { display: none; }
@@ -481,7 +483,7 @@ kbd {
 .modes .note { flex: 1 1 100%; }
 .mode-group { display: inline-flex; gap: 6px; }
 .note { font-size: 11px; color: var(--muted); }
-.cap-hint { font-size: 10.5px; color: var(--dim); margin: 0; }
+.cap-hint { font-size: 10.5px; color: var(--dim); margin: auto 0 0; }
 
 .rec-actions { gap: 8px; flex-wrap: wrap; align-items: center; }
 
@@ -504,17 +506,22 @@ kbd {
   display: grid;
   place-items: center;
   border-radius: 50%;
-  border: 1px solid #34343e;
+  border: 1px solid #3a3a46;
   background: #17171c;
-  color: #7e7e8a;
-  font-size: 9.5px;
+  color: #9ca3af;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
+  text-align: center;
   cursor: help;
+  user-select: none;
 }
 
 .hint-dot::after {
   content: attr(data-tip);
   position: absolute;
-  top: calc(100% + 8px);
+  bottom: calc(100% + 8px);
+  top: auto;
   left: 50%;
   transform: translateX(-50%) scale(0.96);
   width: max-content;
@@ -531,7 +538,7 @@ kbd {
   opacity: 0;
   pointer-events: none;
   transition: 0.15s;
-  z-index: 50;
+  z-index: 999;
 }
 
 .hint-dot:hover::after {
@@ -630,6 +637,81 @@ kbd {
 }
 
 .btn.rec.recording .rec-dot { animation: rec-blink 1.4s ease-in-out infinite; }
+
+
+/* 音量條 */
+.meters {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 9px;
+  border-top: 1px solid rgba(255, 255, 255, 0.05);
+}
+
+.meter-row { display: flex; align-items: center; gap: 8px; transition: opacity 0.2s; }
+.meter-row.off { opacity: 0.35; }
+
+.meter-icon {
+  width: 14px;
+  font-size: 10px;
+  text-align: center;
+  filter: grayscale(0.35);
+}
+
+.meter-label {
+  width: 26px;
+  font-size: 9.5px;
+  font-weight: 600;
+  letter-spacing: 0.5px;
+  color: var(--muted);
+  font-family: ui-monospace, Consolas, monospace;
+}
+
+.meter-track {
+  position: relative;
+  flex: 1;
+  height: 6px;
+  border-radius: 999px;
+  background: #1a1a20;
+  overflow: hidden;
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.035);
+}
+
+.meter-gradient {
+  position: absolute;
+  inset: 0;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #10b981 0%, #10b981 45%, #f59e0b 72%, #ef4444 100%);
+}
+
+/* 未達到的音量區段用軌道底色蓋住，漸層本身固定在整條軌道上 */
+.meter-shade {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0%;
+  right: 0;
+  border-radius: 0 999px 999px 0;
+  background: #1a1a20;
+  transition: left 50ms linear;
+  will-change: left;
+}
+
+kbd.keycap {
+  cursor: pointer;
+  transition: background 0.12s, color 0.12s, border-color 0.12s;
+}
+
+kbd.keycap:hover {
+  background: rgba(255, 255, 255, 0.16);
+  color: #fff;
+}
+
+kbd.keycap.capturing {
+  background: rgba(91, 140, 255, 0.2);
+  border-color: var(--accent-2);
+  color: #9dc0ff;
+}
 
 /* 窄視窗微調 */
 @media (max-width: 900px) {
