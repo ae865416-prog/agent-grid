@@ -37,6 +37,7 @@ token.*
 
 # ── 整理出來的暫存物與打包成品（不進版控）────────────
 /_cleanup/
+/AgentGrid.exe
 /AgentGrid*.Zip
 *.Zip
 
