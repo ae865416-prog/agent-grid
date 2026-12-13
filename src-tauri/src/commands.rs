@@ -1454,3 +1454,122 @@ fn run_ffmpeg(
     }
     Ok(())
 }
+// ── 影片預覽（左側媒體卡：第一幀縮圖 + 中繼資料）─────────────────
+
+/// 選檔後左側媒體卡要用的資訊。
+#[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VideoPreviewInfo {
+    /// 抽好的縮圖（暫存 JPG 絕對路徑），前端用 convertFileSrc 轉 asset:// URL
+    pub thumb_path: String,
+    /// 例如 01:24 / 1:02:33
+    pub duration_text: String,
+    /// 例如 1920×1080
+    pub resolution_text: String,
+    /// 例如 14.2 MB
+    pub file_size_text: String,
+}
+
+/// 縮圖快取檔名：同一支影片（路徑＋大小＋修改時間沒變）就重用，不重抽。
+fn thumb_cache_path(video: &std::path::Path) -> PathBuf {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    video.to_string_lossy().hash(&mut hasher);
+    if let Ok(meta) = std::fs::metadata(video) {
+        meta.len().hash(&mut hasher);
+        if let Ok(modified) = meta.modified() {
+            if let Ok(d) = modified.duration_since(std::time::UNIX_EPOCH) {
+                d.as_secs().hash(&mut hasher);
+            }
+        }
+    }
+    std::env::temp_dir().join(format!("agentgrid-thumb-{:016x}.jpg", hasher.finish()))
+}
+
+/// 用 ffmpeg 抽一張縮到 640 寬的 JPG；成功且檔案有內容才回 true。
+fn extract_thumb(
+    exe: &std::path::Path,
+    video: &std::path::Path,
+    out: &std::path::Path,
+    ss: &str,
+) -> bool {
+    let mut cmd = std::process::Command::new(exe);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let status = cmd
+        .args(["-hide_banner", "-loglevel", "error", "-ss", ss, "-i"])
+        .arg(video)
+        .args(["-frames:v", "1", "-vf", "scale=640:-2", "-q:v", "3", "-y"])
+        .arg(out)
+        .status();
+    matches!(status, Ok(s) if s.success())
+        && out
+            .metadata()
+            .map(|m| m.len() > 256)
+            .unwrap_or(false)
+}
+
+fn fmt_duration_text(secs: f64) -> String {
+    let total = secs.max(0.0).round() as u64;
+    let (h, m, s) = (total / 3600, (total % 3600) / 60, total % 60);
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m:02}:{s:02}")
+    }
+}
+
+fn fmt_size_text(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
+    let mut value = bytes as f64;
+    let mut idx = 0;
+    while value >= 1024.0 && idx < UNITS.len() - 1 {
+        value /= 1024.0;
+        idx += 1;
+    }
+    let digits = if value >= 100.0 || idx == 0 { 0 } else { 1 };
+    format!("{:.*} {}", digits, value, UNITS[idx])
+}
+
+fn preview_info_blocking(video_path: &str) -> Result<VideoPreviewInfo, String> {
+    let video = PathBuf::from(video_path);
+    if !video.is_file() {
+        return Err("找不到影片檔".into());
+    }
+    let exe = ffmpeg::ensure().map_err(|e| e.to_string())?;
+    let meta = decode::probe(&exe, &video).map_err(|e| format!("讀不到影片資訊：{e}"))?;
+
+    let thumb = thumb_cache_path(&video);
+    let cached = thumb
+        .metadata()
+        .map(|m| m.len() > 256)
+        .unwrap_or(false);
+    if !cached {
+        // 0.1 秒處抓一幀；極短片抓不到就回頭從 0 秒再試
+        if !extract_thumb(&exe, &video, &thumb, "0.100") {
+            let _ = std::fs::remove_file(&thumb);
+            if !extract_thumb(&exe, &video, &thumb, "0") {
+                return Err("抓不到影片畫面（可能沒有影像軌）".into());
+            }
+        }
+    }
+
+    let size = std::fs::metadata(&video).map(|m| m.len()).unwrap_or(0);
+    Ok(VideoPreviewInfo {
+        thumb_path: thumb.to_string_lossy().to_string(),
+        duration_text: fmt_duration_text(meta.duration),
+        resolution_text: format!("{}×{}", meta.width, meta.height),
+        file_size_text: fmt_size_text(size),
+    })
+}
+
+/// 產生左側媒體卡的預覽資訊（抽幀與 probe 都是阻塞工作，丟到背景執行緒）。
+#[tauri::command]
+pub async fn get_video_preview_info(video_path: String) -> Result<VideoPreviewInfo, String> {
+    tauri::async_runtime::spawn_blocking(move || preview_info_blocking(&video_path))
+        .await
+        .map_err(|e| format!("預覽產生失敗：{e}"))?
+}

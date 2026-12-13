@@ -129,9 +129,16 @@
       );
     }
 
+    // 說明收進 (?) 懸浮提示，面板上不再留一長串灰字
     const note = $('nativeNote');
-    note.hidden = tips.length === 0;
+    note.hidden = true;
     note.textContent = tips.join(' ');
+    const hint = $('nativeHint');
+    if (hint) {
+      if (tips.length) hint.dataset.tip = tips.join(' ');
+      else hint.removeAttribute('data-tip');
+      hint.hidden = tips.length === 0;
+    }
   }
 
   function renderRoi(roi, enabled) {
@@ -266,6 +273,7 @@
         config[field] = def;
       }
       stopCapture();
+      updateKeycaps();
       const which =
         target === 'start' ? '開始熱鍵' : target === 'pause' ? '暫停熱鍵' : '停止熱鍵';
       setStatus(`${which}改成 ${hotkeyLabel(config[field])}`, 'ok');
@@ -353,20 +361,81 @@
    * - 錄影結束     → autoConvertRecording
    * 兩個都不勾就是純錄影機：只存影片、不切圖。
    */
+  // ── 影片預覽（Rust 抽第一幀 + probe 中繼資料）────────────
+  /** 每次選檔遞增，避免快速換檔時舊結果蓋掉新的 */
+  let previewToken = 0;
+
+  function showThumb(src) {
+    const thumb = $('mediaThumb');
+    const empty = $('mediaEmpty');
+    const img = $('thumbImg');
+    if (!thumb || !empty || !img) return;
+    if (src) {
+      img.src = src;
+      thumb.hidden = false;
+      empty.hidden = true;
+    } else {
+      img.removeAttribute('src');
+      thumb.hidden = true;
+      empty.hidden = false;
+    }
+  }
+
+  function setBadge(id, text) {
+    const el = $(id);
+    if (!el) return;
+    if (text) {
+      el.textContent = text;
+      el.hidden = false;
+    } else {
+      el.hidden = true;
+    }
+  }
+
+  /**
+   * HEVC 影片在 Win10 的 <video> 解不開，所以縮圖一律交給 Rust + ffmpeg：
+   * 抽好第一幀存到暫存資料夾，這裡只負責換成 asset:// URL 丟進 <img>。
+   */
+  async function loadPreview(path, meta) {
+    const token = ++previewToken;
+    setBadge('fiRes', '');
+    setBadge('fiDur', '');
+    setBadge('fiSize', '');
+    showThumb(null);
+    if (!invoke) return;
+    try {
+      const info = await invoke('get_video_preview_info', { videoPath: path });
+      if (token !== previewToken) return;
+      const toSrc = T?.core?.convertFileSrc;
+      const src = toSrc ? toSrc(info.thumbPath) : info.thumbPath;
+      showThumb(src);
+      setBadge('fiRes', info.resolutionText);
+      setBadge('fiDur', info.durationText);
+      setBadge('fiSize', info.fileSizeText);
+      if (!meta) {
+        $('fiMeta').textContent = info.fileSizeText + ' · ' + info.durationText;
+      }
+    } catch (e) {
+      if (token !== previewToken) return;
+      showThumb(null);
+      setStatus('縮圖產生失敗：' + e, 'err');
+    }
+  }
+
   function onVideoPicked(path, meta, opts = {}) {
     if (!path) return;
     const fromRecording = !!opts.fromRecording;
     currentVideo = path;
     const name = basename(path);
     $('fiName').textContent = name;
+    $('fiName').title = path;
     $('fiMeta').textContent = meta || '';
+    $('fiMeta').title = meta || '';
     $('fileinfo').hidden = false;
-    $('dropzone').classList.add('done');
-    $('dropzone').querySelector('.dz-main').textContent = '已載入：' + name;
-    $('dropzone').querySelector('.dz-hint').textContent = '點一下可重新選檔，或直接把新檔案拖進來';
     $('btnConvert').disabled = false;
     $('btnOpen').disabled = false;
     setStatus('已載入 ' + name, 'ok');
+    loadPreview(path, meta);
 
     const auto = fromRecording ? config.autoConvertRecording : config.autoConvertFile;
     if (auto) {
@@ -615,7 +684,9 @@
     }
     if (pause) {
       pause.disabled = !on || recState.busy;
-      pause.textContent = recState.paused ? '繼續' : '暫停';
+      const label = $('pauseLabel');
+      if (label) label.textContent = recState.paused ? '繼續' : '暫停';
+      else pause.textContent = recState.paused ? '繼續' : '暫停';
       pause.classList.toggle('paused', recState.paused);
     }
     if (stop) stop.disabled = !on || recState.busy;
@@ -810,16 +881,15 @@
   function renderHotkeyState(st) {
     const el = $('hotkeyState');
     if (!el) return;
-    if (!st || !st.message) {
+    // 註冊成功時不佔版面：實際按鍵已經直接標在按鈕的 keycap 上
+    if (!st || st.ok !== false) {
       el.hidden = true;
       return;
     }
     el.hidden = false;
     el.textContent = st.message;
-    el.classList.toggle('bad', st.ok === false);
-    el.title = st.ok
-      ? '熱鍵已註冊成功，程式沒在前景時也按得到'
-      : '熱鍵沒有正常註冊（可能被其他程式占用，或同時開了兩份本程式）';
+    el.classList.add('bad');
+    el.title = '熱鍵沒有正常註冊（可能被其他程式占用，或同時開了兩份本程式）';
   }
 
   async function listenEvents() {
@@ -932,8 +1002,48 @@
     });
   }
 
+  // ── 右欄分段切換（錄影 / 網格）───────────────────────────
+  const TAB_KEY = 'agentgrid.tab';
+
+  function setTab(which) {
+    const rec = which !== 'grid';
+    $('tabRec').classList.toggle('active', rec);
+    $('tabGrid').classList.toggle('active', !rec);
+    $('tabRec').setAttribute('aria-selected', String(rec));
+    $('tabGrid').setAttribute('aria-selected', String(!rec));
+    $('panelRec').hidden = !rec;
+    $('panelGrid').hidden = rec;
+    try {
+      localStorage.setItem(TAB_KEY, rec ? 'rec' : 'grid');
+    } catch (_) {}
+  }
+
+  function initTabs() {
+    $('tabRec').addEventListener('click', () => setTab('rec'));
+    $('tabGrid').addEventListener('click', () => setTab('grid'));
+    let saved = 'rec';
+    try {
+      saved = localStorage.getItem(TAB_KEY) || 'rec';
+    } catch (_) {}
+    setTab(saved);
+  }
+
+  /** 把實際生效的三顆熱鍵寫進按鈕旁的 keycap 徽章 */
+  function updateKeycaps() {
+    const pairs = [
+      ['kbdStart', config.startHotkey],
+      ['kbdPause', config.pauseHotkey],
+      ['kbdStop', config.hotkey],
+    ];
+    for (const [id, hk] of pairs) {
+      const el = $(id);
+      if (el && hk) el.textContent = hotkeyLabel(hk);
+    }
+  }
+
   async function boot() {
     bind();
+    initTabs();
     await loadConfig();
     applyConfigToUi();
     renderMode();
@@ -945,6 +1055,7 @@
     await initDragDrop();
     await listenEvents();
     await loadHotkeyState();
+    updateKeycaps();
     setStatus(invoke ? '等待影片...' : '未連上 Tauri 後端');
   }
 

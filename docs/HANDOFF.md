@@ -71,12 +71,45 @@ $env:AGENTGRID_TEST_RECORD=12; $env:AGENTGRID_TEST_PAUSE_AT=3; $env:AGENTGRID_TE
 
 驗證小抄：截圖時務必用 DPI-aware 的方式抓，不然量到的位置全部會對不上（PITFALLS 有寫）。
 
+
+## 本階段已完成（2026-12-13 下半場）：主視窗雙欄重構 + 影片預覽
+
+### 4. 影片預覽（`commands::get_video_preview_info`）
+
+- 選檔後由 Rust + ffmpeg 抽第一幀（`-ss 0.100`，失敗自動退回 `-ss 0`），存成 640 寬 JPG 到 `%TEMP%`。
+- 縮圖檔名用「影片路徑＋大小＋mtime」hash 快取，同一支影片不會重抽。
+- 回傳 `thumbPath / durationText / resolutionText / fileSizeText`，前端用 `convertFileSrc()` 轉 `asset://` 顯示。
+  → HEVC 在 Win10 的 `<video>` 解不開，所以**不要**想改用影片元素做預覽。
+- `tauri.conf.json` 的 `assetProtocol.scope` 目前是 `["**"]`（全部可讀）；之後若要收緊，記得保留 `$TEMP/**`，否則縮圖會載不到。
+
+### 5. 前端：左右雙欄工作區
+
+- 視窗預設 **980×640**（最小 860×580、可縮放），`100vh` grid 佈局，正常尺寸下**零捲軸**。
+- 左欄：媒體卡（未載入＝虛線拖曳框；已載入＝滿版 `object-fit: cover` 縮圖＋ hover 播放鈕與「更換影片」提示）
+  → 檔名＋ `[解析度] [時長] [大小]` 三顆 badge → 儲存位置卡（路徑 ellipsis＋`title` 完整路徑）。
+- 右欄：`[🔴 螢幕錄影]` / `[🧩 AI 網格大圖]` 分段切換（選擇會記在 localStorage），
+  熱鍵以 `kbd` keycap 直接標在按鈕上（會跟設定頁同步，成功時不再顯示重複的灰字說明），
+  長句說明全部收進選項旁的 `(?)` 懸浮提示（`.hint-dot[data-tip]`）。
+- 底部 Action Bar：左側狀態燈、右側開啟資料夾 / 取消 / 開始轉換。
+
+### 驗證方式
+
+```powershell
+cd src-tauri
+cargo test --offline --lib      # 49 passed
+cargo build --offline           # 前端改動會自動重新嵌入（build.rs 有監看 ../src）
+```
+
+實測小抄（自動化用）：
+
+- 截自家視窗千萬別用一般截圖：用 `PrintWindow(hwnd, hdc, PW_RENDERFULLCONTENT=2)` 才不會被其他視窗蓋住。
+- 選檔對話框自動化：`Set-Clipboard` 放好影片路徑 → 點 dropzone → 找到 `#32770` 對話框 → Ctrl+V、Enter。
 ## 下一步
 
-- 等風看過膠囊的視覺細節（寬度、毛玻璃、按鈕間距都在 `hud.rs` 常數與 `recbar.css`）。
-- 若要固定顯示 tray 圖示（不進隱藏區）得動使用者 registry，先不做。
-- release 版還沒重建：確認這輪沒問題後 `cargo build --release --offline` 更新桌面捷徑那顆。
-- 舊的 `commands::pick_window_to_record` 等流程不變，但之後若新增視窗記得也套 `hide::hide_from_capture`。
+- 等風看過新版雙欄介面的間距與比例（`.panel` 目前是高度自適應，右欄下方刻意留白）。
+- 右欄在最小視窗（860×580）下要再確認一次沒有捲軸。
+- 膠囊/tray 那組沒有改動，維持原樣。
+- release 版已隨本階段重建，桌面捷徑即為最新版。
 
 ## 索引
 

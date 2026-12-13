@@ -12,14 +12,14 @@
       {
         "label": "main",
         "title": "螢幕錄影 ➔ AI 網格大圖",
-        "width": 780,
-        "height": 920,
-        "minWidth": 780,
-        "minHeight": 700,
-        "resizable": false,
+        "width": 980,
+        "height": 640,
+        "minWidth": 860,
+        "minHeight": 580,
+        "resizable": true,
         "maximizable": false,
         "fullscreen": false,
-        "center": false,
+        "center": true,
         "theme": "Dark",
         "backgroundColor": "#151517"
       }

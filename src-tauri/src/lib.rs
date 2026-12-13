@@ -457,6 +457,7 @@ pub fn run() {
             commands::get_hotkey_state,
             commands::save_config,
             commands::pick_video,
+            commands::get_video_preview_info,
             commands::pick_output_dir,
             commands::pick_record_dir,
             commands::open_output_dir,
@@ -609,6 +610,21 @@ pub fn run() {
                     }
                     if std::env::var("AGENTGRID_TEST_RECBAR").is_ok() {
                         let _ = commands::show_recbar(&handle);
+                    }
+                    // 開發驗證用：直接餵一支影片給前端（走跟「錄影完成」同一條事件）
+                    if let Ok(vp) = std::env::var("AGENTGRID_TEST_VIDEO") {
+                        let h = handle.clone();
+                        std::thread::spawn(move || {
+                            std::thread::sleep(std::time::Duration::from_millis(1500));
+                            let _ = h.emit(
+                                "recording-done",
+                                serde_json::json!({
+                                    "ok": true,
+                                    "videoPath": vp,
+                                    "message": "測試載入",
+                                }),
+                            );
+                        });
                     }
                     // 自動錄影 N 秒後停止（驗證錄影 / 音訊 / 格式轉換用）
                     if let Ok(secs) = std::env::var("AGENTGRID_TEST_RECORD") {
